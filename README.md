@@ -63,6 +63,32 @@ In a Colab notebook, install into its current Python environment with
 `%pip install -e /content/RAG-Pipeline` after cloning there. Corpus preparation
 does not need a GPU runtime.
 
+For full-Wikipedia preparation on a Colab GPU runtime, open
+[`notebooks/prepare_colab.ipynb`](notebooks/prepare_colab.ipynb). It mounts Google
+Drive, installs `.[retrieval,index-gpu]`, checks real FAISS GPU execution, then
+downloads the corpus, builds a SQLite passage store, generates embeddings,
+builds resumable float32 index shards on GPU, and saves a Top-5 search check.
+All artifacts/checkpoints go directly to `MyDrive/RAG/artifacts/`; code and model
+cache stay in `/content`. Change the output directory in the first code cell.
+The notebook records the first installed repository commit and dependency
+versions on Drive and reuses them after a runtime replacement. Start with a
+fresh GPU runtime; the GPU wheel needs a compatible Linux/Python/CUDA 12/GPU
+combination, not simply a CUDA-enabled PyTorch installation.
+
+Then open [`notebooks/run_rag_colab.ipynb`](notebooks/run_rag_colab.ipynb) in a
+fresh L4/A100 GPU runtime to run retrieval and the Llama-3.1-8B-Instruct reader
+against those artifacts. Set `MODE="cached"` to retrieve batches once and reuse
+saved contexts, or `MODE="live"` to retrieve for each question. Defaults are NQ
+dev, 100 questions (`LIMIT=None` for the full split), Top-20 and a float16 reader.
+Select `nq`, `triviaqa`, `hotpotqa` or `2wiki` in the config cell. Grant the
+notebook access to a Colab `HF_TOKEN` secret whose account has Llama model access.
+QA, contexts, resumable predictions and EM/F1/token/timing summaries are saved on
+Drive; each mode has its own run directory. Change `RUN_NAME` when changing
+experiment settings. This notebook reuses prepare's commit/constraints and
+records its reader revision/environment separately, without changing prepare's
+artifacts. Live full-index retrieval from Drive can be slow because it scans the
+shards for each question.
+
 In another paper repository, install this project using its local path, or pin
 the Git commit when installing from its remote. Normal imports work regardless
 of the current directory; there is no need to modify `sys.path` or copy files.
@@ -576,10 +602,12 @@ GPU execution needs a **GPU-enabled FAISS build**, not merely a CUDA-enabled
 PyTorch install. It uses only FAISS and NumPy; no Torch imports are added to
 index operations. CPU remains the default, even in an environment with a GPU.
 
-The `index` extra deliberately installs `faiss-cpu` and should not be installed
-in a GPU environment. CPU and GPU distributions expose the same `faiss` module;
-use just one distribution per environment. If replacing a distribution after
-importing FAISS in a notebook, restart the kernel before checking GPU support.
+Choose exactly one extra: `index` installs `faiss-cpu`, while `index-gpu`
+installs the CUDA 12 community wheel `faiss-gpu-cu12`. CPU and GPU distributions
+expose the same `faiss` module; do not install both extras in one environment.
+If replacing a distribution after importing FAISS in a notebook, restart the
+kernel before checking GPU support. Installing an extra does not change the
+default execution device: select `device="cuda:0"` explicitly for GPU work.
 
 ### Environment setup
 
@@ -597,8 +625,10 @@ For a fresh Colab GPU runtime, a CUDA-12-compatible example is:
 
 ```python
 # In the cloned project directory, in notebook cells:
-%pip install faiss-gpu-cu12
-%pip install -e . numpy
+%pip uninstall -y faiss-cpu
+%pip install -e ".[index-gpu]"
+# Include the encoder when preparing passages or encoding queries:
+%pip install -e ".[retrieval,index-gpu]"
 ```
 
 `faiss-gpu-cu12` is a **community wheel**, not an official Meta/PyTorch release.

@@ -21,6 +21,7 @@ class OptionalRetrievalTests(unittest.TestCase):
             )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('pip install -e ".[index]"', result.stderr)
+        self.assertIn('pip install -e ".[index-gpu]"', result.stderr)
 
     def test_base_and_data_import_without_optional_dependencies(self):
         root = str(Path(__file__).resolve().parents[1])

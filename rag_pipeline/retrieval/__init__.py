@@ -39,7 +39,8 @@ def __getattr__(name):
     except ModuleNotFoundError as error:
         if name in {"Indexer", "build_index", "ShardedIndex", "retrieve_to_file"} and error.name in {"numpy", "faiss"}:
             raise ImportError(
-                'FAISS indexing requires the index extra: pip install -e ".[index]"'
+                'FAISS indexing requires an extra: pip install -e ".[index]" (CPU) '
+                'or pip install -e ".[index-gpu]" (CUDA 12); install only one FAISS distribution.'
             ) from error
         if error.name in {"numpy", "torch", "transformers"}:
             raise ImportError(

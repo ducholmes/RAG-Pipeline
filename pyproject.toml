@@ -13,6 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 retrieval = ["numpy>=1.24", "torch>=2.6", "transformers>=4.44,<5"]
 index = ["numpy>=1.24", "faiss-cpu>=1.8"]
+index-gpu = ["numpy>=1.24", "faiss-gpu-cu12"]
 reader = ["torch>=2.6", "transformers>=4.44,<5"]
 qa = ["datasets>=4,<5", "huggingface-hub>=0.25,<1"]
 

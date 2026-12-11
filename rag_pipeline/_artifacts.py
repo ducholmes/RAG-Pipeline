@@ -20,7 +20,7 @@ def file_info(path):
 
 def runtime_versions():
     result = {"python": platform.python_version()}
-    for name in ("rag-pipeline", "datasets", "huggingface-hub", "numpy", "torch", "transformers", "faiss-cpu", "faiss-gpu"):
+    for name in ("rag-pipeline", "datasets", "huggingface-hub", "numpy", "torch", "transformers", "faiss-cpu", "faiss-gpu", "faiss-gpu-cu12"):
         try:
             result[name] = version(name)
         except PackageNotFoundError:

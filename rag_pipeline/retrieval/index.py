@@ -85,7 +85,8 @@ def _check_gpu(device_id):
     if any(not callable(getattr(faiss, name, None)) for name in required):
         raise RuntimeError(
             "CUDA indexing requires a GPU-enabled FAISS build; faiss-cpu and PyTorch CUDA alone are not sufficient. "
-            "Install a compatible FAISS GPU build as described in the README."
+            'Install a compatible FAISS GPU build with pip install -e ".[index-gpu]" '
+            "(CUDA 12), replacing faiss-cpu first; see the README."
         )
     try:
         count = faiss.get_num_gpus()
