@@ -3,10 +3,13 @@
 from contextlib import closing, contextmanager
 from copy import deepcopy
 import importlib.util
+import gzip
 from itertools import islice
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -77,6 +80,37 @@ class StoreTests(unittest.TestCase):
             stream.write("\n")
         with self.assertRaisesRegex(ValueError, "same source"):
             build_passage_store(self.source, self.store_path, resume=True)
+
+    def test_gzip_resume_after_worker_exits_with_an_uncommitted_transaction(self):
+        source = self.root / "corpus.jsonl.gz"
+        with gzip.open(source, "wb") as stream:
+            stream.write(self.source.read_bytes())
+        # First batch commits; the process dies while writing the second.
+        script = """
+import os
+import sys
+import rag_pipeline.data.store as stores
+original = stores._insert_batch
+def insert(connection, state, batch):
+    if state['rows']:
+        connection.execute('INSERT INTO passages VALUES (?,?,?,?)', batch[0])
+        stores._save_state(connection, {**state, 'rows': state['rows'] + 1})
+        os._exit(87)
+    return original(connection, state, batch)
+stores._insert_batch = insert
+stores.build_passage_store(sys.argv[1], sys.argv[2], batch_size=2)
+"""
+        worker = subprocess.run(
+            [sys.executable, "-c", script, str(source), str(self.store_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(worker.returncode, 87, worker.stderr)
+        self.assertFalse(self.store_path.exists())
+        self.assertTrue(Path(str(self.store_path) + ".part").exists())
+        build_passage_store(source, self.store_path, batch_size=3, resume=True)
+        self.assertEqual(verify_passage_store(self.store_path)["rows"], 11)
+        with SQLitePassageStore(self.store_path) as store:
+            self.assertEqual(list(store), [f"{i:03d}" for i in range(11)])
 
     def test_changed_database_rejected_and_relocated_identical_database_refreshes(self):
         self.build_store()

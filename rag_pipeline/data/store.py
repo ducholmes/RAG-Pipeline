@@ -6,14 +6,19 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import logging
 from numbers import Integral
 from pathlib import Path
 import sqlite3
+import time
 import uuid
 
 from .._artifacts import file_info
 from ..types import Document
 from .loaders import iter_corpus
+
+
+logger = logging.getLogger(__name__)
 
 
 def _atomic_json(path, value):
@@ -60,6 +65,7 @@ def _id_hash(connection):
 
 
 def _seal(path, state):
+    logger.info("Computing completed SQLite checksum: %s", path)
     metadata = {**state, "database": file_info(path), "database_mtime_ns": path.stat().st_mtime_ns,
                 "created_at_utc": datetime.now(timezone.utc).isoformat()}
     _atomic_json(path.with_name(path.name + ".manifest.json"), metadata)
@@ -76,7 +82,9 @@ def build_passage_store(corpus_path, store_path, *, batch_size=5000, resume=Fals
     if source.resolve() == target.resolve():
         raise ValueError("store must differ from source")
     source_stat = source.stat()
+    logger.info("Checking source checksum: %s (%s bytes)", source, source_stat.st_size)
     fingerprint = {"path": str(source.resolve()), **file_info(source)}
+    logger.info("Source checksum complete")
     if (source.stat().st_size, source.stat().st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
         raise ValueError("source changed while computing corpus checksum")
     staged = target.with_name(target.name + ".part")
@@ -84,6 +92,7 @@ def build_passage_store(corpus_path, store_path, *, batch_size=5000, resume=Fals
     if target.exists():
         if not resume:
             raise FileExistsError(f"{target}: store already exists")
+        logger.info("Checking existing completed store: %s", target)
         with closing(sqlite3.connect(f"{target.resolve().as_uri()}?mode=ro", uri=True)) as connection:
             state = _state(connection)
         if not state["complete"] or any(state["source"][key] != fingerprint[key] for key in ("sha256", "size_bytes")):
@@ -91,14 +100,17 @@ def build_passage_store(corpus_path, store_path, *, batch_size=5000, resume=Fals
         if not manifest.exists():
             _seal(target, state)  # Recover a crash between DB promotion and manifest.
         verify_passage_store(target)
+        logger.info("Reusing completed store: %s committed passages", state["rows"])
         return target
     if manifest.exists() or (staged.exists() and not resume):
         raise FileExistsError(f"{target}: existing store state requires resume=True")
     target.parent.mkdir(parents=True, exist_ok=True)
+    logger.info("Opening SQLite work file: %s", staged)
     connection = sqlite3.connect(staged)
     try:
         connection.execute("PRAGMA cache_size=-65536")
         connection.execute("PRAGMA synchronous=FULL")
+        logger.info("Reading checkpoint; SQLite may first recover an interrupted transaction")
         if connection.execute("SELECT name FROM sqlite_master WHERE name='metadata'").fetchone():
             state = _state(connection)
             if any(state["source"][key] != fingerprint[key] for key in ("sha256", "size_bytes")):
@@ -111,20 +123,31 @@ def build_passage_store(corpus_path, store_path, *, batch_size=5000, resume=Fals
             _save_state(connection, state)
             connection.commit()
         if not state["complete"]:
+            logger.info("Checkpoint: %s committed passages; replaying source to this row", state["rows"])
+            reported_at = time.monotonic()
             with closing(iter_corpus(source)) as documents:
-                for _ in range(state["rows"]):
+                for row in range(state["rows"]):
                     if next(documents, None) is None:
                         raise ValueError("source ends before store checkpoint")
+                    if (row + 1) % 10000 == 0 and time.monotonic() - reported_at >= 15:
+                        logger.info("Replayed %s / %s source passages", row + 1, state["rows"])
+                        reported_at = time.monotonic()
+                logger.info("Replay complete; inserting passages in batches of %s", batch_size)
+                reported_at = time.monotonic()
                 batch = []
                 for document in documents:
                     batch.append((state["rows"] + len(batch), document.id, document.title, document.text))
                     if len(batch) == batch_size:
                         _insert_batch(connection, state, batch)
                         batch = []
+                        if time.monotonic() - reported_at >= 15:
+                            logger.info("SQLite checkpoint: %s passages committed", state["rows"])
+                            reported_at = time.monotonic()
                 if batch:
                     _insert_batch(connection, state, batch)
             if (source.stat().st_size, source.stat().st_mtime_ns) != (source_stat.st_size, source_stat.st_mtime_ns):
                 raise ValueError("source changed while building passage store")
+            logger.info("All %s passages inserted; checking ID order and SQLite integrity", state["rows"])
             rows, digest = _id_hash(connection)
             if not rows or rows != state["rows"] or connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError("store row count/integrity check failed")
@@ -135,8 +158,10 @@ def build_passage_store(corpus_path, store_path, *, batch_size=5000, resume=Fals
         raise ValueError(f"duplicate or invalid passage ID: {error}") from error
     finally:
         connection.close()
+    logger.info("Publishing completed SQLite store: %s", target)
     staged.replace(target)
     _seal(target, state)
+    logger.info("SQLite store complete: %s passages", state["rows"])
     return target
 
 
