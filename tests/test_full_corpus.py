@@ -118,7 +118,7 @@ stores.build_passage_store(sys.argv[1], sys.argv[2], batch_size=2)
         stat = self.store_path.stat()
         os.utime(self.store_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10000000))
         with self.assertRaisesRegex(ValueError, "verify-store"):
-            SQLitePassageStore(self.store_path)
+            SQLitePassageStore(self.store_path, strict_mtime=True)
         verify_passage_store(self.store_path, refresh=True)
         with SQLitePassageStore(self.store_path) as store:
             self.assertEqual(len(store), 11)
@@ -127,6 +127,39 @@ stores.build_passage_store(sys.argv[1], sys.argv[2], batch_size=2)
                 db.execute("UPDATE passages SET text='modified' WHERE row_idx=0")
         with self.assertRaisesRegex(ValueError, "checksum"):
             verify_passage_store(self.store_path, refresh=True)
+
+    def test_fast_open_accepts_mtime_drift_without_scanning_or_rewriting_manifest(self):
+        self.build_store()
+        manifest = self.store_path.with_name(self.store_path.name + ".manifest.json")
+        original = manifest.read_bytes()
+        import os
+        stat = self.store_path.stat()
+        os.utime(self.store_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10000000))
+        with patch.object(stores, "file_info", side_effect=AssertionError("full checksum scan")), \
+             patch.object(stores, "_id_hash", side_effect=AssertionError("full ID scan")):
+            with SQLitePassageStore(self.store_path) as store:
+                self.assertEqual(len(store), 11)
+                self.assertEqual(store["010"].text, "passage 10")
+                identity = store.identity
+        self.assertEqual(manifest.read_bytes(), original)
+        verify_passage_store(self.store_path, refresh=True)
+        with SQLitePassageStore(self.store_path) as store:
+            self.assertEqual(store.identity, identity)
+
+    def test_fast_open_rejects_incomplete_wrong_size_and_wrong_store_identity(self):
+        self.build_store()
+        manifest = self.store_path.with_name(self.store_path.name + ".manifest.json")
+        original = json.loads(manifest.read_text())
+        for override, message in (
+            ({"complete": False}, "incomplete"),
+            ({"database": {**original["database"], "size_bytes": 1}}, "size changed"),
+            ({"store_id": "another-store"}, "metadata disagrees"),
+            ({"rows": 12}, "metadata disagrees"),
+        ):
+            manifest.write_text(json.dumps({**original, **override}))
+            with self.assertRaisesRegex(ValueError, message):
+                SQLitePassageStore(self.store_path)
+        manifest.write_text(json.dumps(original))
 
 
 class VectorEncoder:

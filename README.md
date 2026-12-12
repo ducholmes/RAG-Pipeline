@@ -55,6 +55,14 @@ Lưu ID, title và text của từng passage. **Đầu ra:** `artifacts/passages
 python prepare_data.py build-store --input artifacts/corpus/psgs_w100.tsv.gz --output artifacts/passages.sqlite --resume
 ```
 
+Trong `notebooks/prepare_colab.ipynb`, mục 5 dùng lại store hoàn tất qua kiểm tra nhanh, không chạy lại build hoặc quét corpus. Sau khi mount Drive và cài môi trường, có thể chạy riêng mục embed, index hoặc tìm kiếm; mỗi cell tự đọc metadata cần thiết.
+
+`SQLitePassageStore` mặc định kiểm tra trạng thái hoàn tất, dung lượng file và metadata bên trong SQLite. Mtime thay đổi khi mount lại Drive được chấp nhận, không tự sửa manifest hoặc kích hoạt quét toàn bộ. Kiểm tra nhanh không phát hiện mọi thay đổi nội dung cùng dung lượng. Có thể bật kiểm tra timestamp cũ bằng `strict_mtime=True`, hoặc chủ động kiểm tra đầy đủ bằng lệnh sau (cell kiểm tra toàn bộ trong notebook mặc định tắt):
+
+```bash
+python prepare_data.py verify-store --input artifacts/passages.sqlite --refresh
+```
+
 ### 3. Chạy embedding
 
 Encode toàn bộ passage bằng Contriever-MSMARCO, float32; tối đa 100.000 passage/file. **Đầu ra:** `artifacts/embeddings/passages_00000.pkl`, `passages_00001.pkl`, … và `artifacts/embeddings/manifest.json`.

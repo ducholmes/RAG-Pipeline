@@ -54,6 +54,7 @@ def _save_state(connection, state):
 
 def _id_hash(connection):
     digest, count = sha256(), 0
+    reported_at = time.monotonic()
     for row_idx, identifier in connection.execute("SELECT row_idx,id FROM passages ORDER BY row_idx"):
         if row_idx != count:
             raise ValueError("passage row indices must be contiguous from zero")
@@ -61,6 +62,9 @@ def _id_hash(connection):
         digest.update(len(data).to_bytes(8, "little"))
         digest.update(data)
         count += 1
+        if count % 10000 == 0 and time.monotonic() - reported_at >= 15:
+            logger.info("ID order check: %s passages scanned", count)
+            reported_at = time.monotonic()
     return count, digest.hexdigest()
 
 
@@ -174,15 +178,24 @@ def _insert_batch(connection, state, batch):
 
 
 class SQLitePassageStore(Mapping):
-    """Read-only passage lookup. Opening uses metadata/stat checks, not a full scan."""
+    """Read-only lookup with completion, size and embedded metadata checks.
 
-    def __init__(self, path, *, cache_mb=64):
+    Drive remounts may change mtime without changing the database. By default
+    mtime is not an integrity check and opening never rewrites the manifest.
+    Use strict_mtime=True for the old timestamp check, or verify_passage_store
+    for full checksum/row/integrity validation. Fast opening cannot detect
+    same-size content changes that leave the embedded metadata unchanged.
+    """
+
+    def __init__(self, path, *, cache_mb=64, strict_mtime=False):
         _positive(cache_mb, "cache_mb")
         self.path = Path(path)
         with self.path.with_name(self.path.name + ".manifest.json").open(encoding="utf-8") as stream:
             self.manifest = json.load(stream)
         stat = self.path.stat()
-        if self.manifest.get("complete") is not True or stat.st_size != self.manifest["database"]["size_bytes"] or stat.st_mtime_ns != self.manifest["database_mtime_ns"]:
+        if self.manifest.get("complete") is not True or stat.st_size != self.manifest["database"]["size_bytes"]:
+            raise ValueError("passage store size changed or incomplete; run verify-store")
+        if strict_mtime and stat.st_mtime_ns != self.manifest["database_mtime_ns"]:
             raise ValueError("passage store changed or incomplete; run verify-store (and refresh metadata for an identical relocated file)")
         self.connection = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
         try:
@@ -268,17 +281,23 @@ def verify_passage_store(path, *, refresh=False):
     manifest = path.with_name(path.name + ".manifest.json")
     with manifest.open(encoding="utf-8") as stream:
         metadata = json.load(stream)
+    logger.info("Verifying SQLite checksum: %s", path)
     if file_info(path) != metadata["database"] or metadata.get("complete") is not True:
         raise ValueError("passage store checksum/size mismatch")
+    logger.info("SQLite checksum matches; checking metadata and ID order")
     connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
     try:
         state = _state(connection)
         rows, digest = _id_hash(connection)
-        if any(state.get(key) != metadata.get(key) for key in ("store_id", "rows", "id_order_sha256", "source", "complete")) or (rows, digest) != (metadata["rows"], metadata["id_order_sha256"]) or connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        if any(state.get(key) != metadata.get(key) for key in ("store_id", "rows", "id_order_sha256", "source", "complete")) or (rows, digest) != (metadata["rows"], metadata["id_order_sha256"]):
+            raise ValueError("passage store integrity/row metadata mismatch")
+        logger.info("ID order verified: %s passages; checking SQLite structure", rows)
+        if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise ValueError("passage store integrity/row metadata mismatch")
     finally:
         connection.close()
     if refresh:
         metadata["database_mtime_ns"] = path.stat().st_mtime_ns
         _atomic_json(manifest, metadata)
+        logger.info("SQLite verified; manifest mtime refreshed")
     return {"valid": True, "rows": rows, "store_id": metadata["store_id"]}
