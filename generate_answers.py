@@ -59,8 +59,7 @@ def main(argv=None):
     parser.add_argument("--output", required=True, help="new JSONL path; also writes <output>.manifest.json")
     parser.add_argument("--model_name_or_path", required=True)
     parser.add_argument("--top_k", type=_positive_int, default=20)
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--dtype", choices=("float32", "float16"), default="float32")
+    parser.add_argument("--device")
     parser.add_argument("--max_new_tokens", type=_positive_int, default=100)
     parser.add_argument("--prompt_template_file", help="UTF-8 template containing {question} and {context}")
     parser.add_argument("--revision")
@@ -92,7 +91,7 @@ def main(argv=None):
             if args.prompt_template_file else QA_PROMPT_TEMPLATE
         )
         reader = TransformersReader(
-            args.model_name_or_path, device=args.device, dtype=args.dtype,
+            args.model_name_or_path, device=args.device,
             max_new_tokens=args.max_new_tokens, prompt_template=template,
             revision=args.revision, cache_dir=args.cache_dir, local_files_only=args.local_files_only,
         )

@@ -391,8 +391,9 @@ class ShardTests(StoreTests):
         fixture.model.save_pretrained(encoder_path)
         fixture.tokenizer.save_pretrained(encoder_path)
         save_tiny_reader(reader_path)
-        model, tokenizer, _ = load_retriever(encoder_path, device="cpu", local_files_only=True)
-        encoder = DenseEncoderModel(model, tokenizer=tokenizer, max_length=16)
+        model, tokenizer, _ = load_retriever(encoder_path, device="cpu")
+        model.eval()
+        encoder = DenseEncoderModel(model, doc_encoder=model, tokenizer=tokenizer, max_length=16)
         self.build_store()
         self.embeddings, self.index_path = self.root / "embeddings", self.root / "index"
         embed_passages(encoder, self.store_path, self.embeddings, batch_size=2, passages_per_file=4)
@@ -407,7 +408,7 @@ class ShardTests(StoreTests):
                 "--layout", "sharded", "--passages", self.store_path, "--shard_size", 3)
         output = self.root / "retrieved.jsonl"
         args = ["--passages", self.store_path, "--index_dir", self.index_path, "--questions", self.questions(),
-                "--output", output, "--top_k", 2, "--local_files_only", "--resume"]
+                "--output", output, "--top_k", 2, "--resume"]
         command("retrieve.py", *args)
         command("retrieve.py", *args)
         args = ["--input", output, "--output_dir", self.root / "run", "--reader_model", reader_path,

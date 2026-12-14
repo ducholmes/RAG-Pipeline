@@ -1,8 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 # Adapted from the DenseEncoderModel in EXIT-RAG/utils/src/beir_utils.py and
 # facebookresearch/contriever/src/beir_utils.py. Licensed under CC BY-NC 4.0;
-# see LICENSE-contriever.txt and NOTICE.md.
-# Changes: single-device inference, streaming, Document inputs, validation, metadata.
+# https://creativecommons.org/licenses/by-nc/4.0/
+# Changes: CPU/CUDA placement, streaming, Document inputs, validation, metadata.
 
 """DenseEncoderModel with the query/corpus API used by the EXIT utilities."""
 
@@ -11,6 +11,7 @@ from itertools import islice
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from ..types import Document
 from . import normalize_text as text_normalization
@@ -23,6 +24,21 @@ def _positive_integer(value, name):
 
 def _model_device(model):
     return next(model.parameters()).device
+
+
+def _gather_embeddings(embeddings):
+    size = torch.tensor([len(embeddings)], device=embeddings.device, dtype=torch.int)
+    sizes = [torch.zeros_like(size) for _ in range(dist.get_world_size())]
+    dist.all_gather(sizes, size)
+    counts = [int(value.item()) for value in sizes]
+    maximum = max(counts)
+    if maximum == 0:
+        return embeddings
+    padded = embeddings.new_empty((maximum, embeddings.shape[1]))
+    padded[:len(embeddings)] = embeddings
+    gathered = [torch.empty_like(padded) for _ in counts]
+    dist.all_gather(gathered, padded)
+    return torch.cat([value[:count] for value, count in zip(gathered, counts)], dim=0)
 
 
 def _model_metadata(model):
@@ -44,7 +60,8 @@ class DenseEncoderModel:
     """Encode finite query/corpus lists or stream (IDs, embeddings) by batch.
 
     Models must follow Contriever's pooled output / normalize keyword contract.
-    No BEIR or distributed runtime is required. Outputs are CPU NumPy float32.
+    Distributed calls split identical inputs by rank and gather in input order.
+    Outputs are CPU NumPy float32; no BEIR runtime is required.
     """
 
     def __init__(
@@ -64,7 +81,7 @@ class DenseEncoderModel:
         if tokenizer is None:
             raise ValueError("tokenizer is required")
         self.query_encoder = query_encoder
-        self.doc_encoder = query_encoder if doc_encoder is None else doc_encoder
+        self.doc_encoder = doc_encoder
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.add_special_tokens = add_special_tokens
@@ -73,20 +90,6 @@ class DenseEncoderModel:
         self.lower_case = lower_case
         self.normalize_text = normalize_text
         self.dimension = query_encoder.config.hidden_size
-        if self.doc_encoder.config.hidden_size != self.dimension:
-            raise ValueError("query and document encoders must have the same embedding dimension")
-        limits = [
-            getattr(query_encoder.config, "max_position_embeddings", None),
-            getattr(self.doc_encoder.config, "max_position_embeddings", None),
-            getattr(tokenizer, "model_max_length", None),
-        ]
-        limits = [value for value in limits if isinstance(value, int) and 0 < value < 10**9]
-        if limits and max_length > min(limits):
-            raise ValueError(f"max_length={max_length} exceeds the model/tokenizer limit {min(limits)}")
-        if add_special_tokens and max_length < tokenizer.num_special_tokens_to_add(pair=False):
-            raise ValueError("max_length is smaller than the required special tokens")
-        self.tokenizer.padding_side = "right"
-        self.tokenizer.truncation_side = "right"
 
     @property
     def metadata(self) -> dict:
@@ -100,7 +103,7 @@ class DenseEncoderModel:
         )
         return {
             "query_encoder": _model_metadata(self.query_encoder),
-            "doc_encoder": _model_metadata(self.doc_encoder),
+            "doc_encoder": _model_metadata(self.doc_encoder) if self.doc_encoder is not None else None,
             "tokenizer": tokenizer_metadata,
             "max_length": self.max_length,
             "add_special_tokens": self.add_special_tokens,
@@ -111,7 +114,7 @@ class DenseEncoderModel:
             "passage_format": "title + space + text when title is nonempty",
             "padding_side": self.tokenizer.padding_side,
             "truncation_side": self.tokenizer.truncation_side,
-            "pooling_dtype": "float32",
+            "pooling_dtype": "model_output",
             "output_dtype": "float32",
         }
 
@@ -128,8 +131,7 @@ class DenseEncoderModel:
         return text
 
     def _encode(self, texts, model, normalize):
-        model.eval()
-        with torch.inference_mode():
+        with torch.no_grad():
             encoded = self.tokenizer.batch_encode_plus(
                 texts,
                 max_length=self.max_length,
@@ -142,10 +144,35 @@ class DenseEncoderModel:
             embeddings = model(**encoded, normalize=normalize)
             if tuple(embeddings.shape) != (len(texts), self.dimension):
                 raise ValueError("encoder returned an unexpected embedding shape")
-            result = embeddings.detach().to(device="cpu", dtype=torch.float32).numpy()
-        if not np.isfinite(result).all():
-            raise ValueError("encoder returned non-finite embeddings")
-        return np.ascontiguousarray(result)
+            if not torch.isfinite(embeddings).all():
+                raise ValueError("encoder returned non-finite embeddings")
+            return embeddings.detach().cpu()
+
+    def _encode_texts(self, texts, model, normalize, batch_size):
+        distributed = dist.is_available() and dist.is_initialized()
+        if distributed:
+            indices = np.array_split(range(len(texts)), dist.get_world_size())[dist.get_rank()]
+            texts = [texts[index] for index in indices]
+        error = None
+        try:
+            batches = [
+                self._encode(texts[start:start + batch_size], model, normalize)
+                for start in range(0, len(texts), batch_size)
+            ]
+            embeddings = torch.cat(batches, dim=0) if batches else torch.empty(
+                (0, self.dimension), dtype=next(model.parameters()).dtype,
+            )
+        except Exception as caught:
+            if not distributed:
+                raise
+            error = f"rank {dist.get_rank()}: {type(caught).__name__}: {caught}"
+        if distributed:
+            errors = [None] * dist.get_world_size()
+            dist.all_gather_object(errors, error)
+            if any(errors):
+                raise RuntimeError("distributed encoding failed: " + "; ".join(value for value in errors if value))
+            embeddings = _gather_embeddings(embeddings.to(_model_device(model)))
+        return np.ascontiguousarray(embeddings.to(device="cpu", dtype=torch.float32).numpy())
 
     @staticmethod
     def _passage(document, require_id=False):
@@ -173,20 +200,16 @@ class DenseEncoderModel:
         while batch := list(islice(iterator, batch_size)):
             yield batch
 
-    def encode_queries(self, queries: Sequence[str], batch_size=32, **kwargs) -> np.ndarray:
+    def encode_queries(self, queries: Sequence[str], batch_size, **kwargs) -> np.ndarray:
         """Encode a finite sequence of questions, preserving order."""
 
         _positive_integer(batch_size, "batch_size")
         if isinstance(queries, (str, bytes)) or not isinstance(queries, Sequence):
             raise ValueError("queries must be a sequence of strings, not a single string")
         queries = [self._preprocess(query) for query in queries]
-        batches = [
-            self._encode(queries[start:start + batch_size], self.query_encoder, self.norm_query)
-            for start in range(0, len(queries), batch_size)
-        ]
-        return np.concatenate(batches) if batches else np.empty((0, self.dimension), dtype=np.float32)
+        return self._encode_texts(queries, self.query_encoder, self.norm_query, batch_size)
 
-    def encode_corpus(self, corpus, batch_size=32, **kwargs) -> np.ndarray:
+    def encode_corpus(self, corpus, batch_size, **kwargs) -> np.ndarray:
         """Reference finite corpus API; dictionaries do not require an ID.
 
         The result accumulates all embeddings. Use iter_encode_corpus for large
@@ -194,24 +217,29 @@ class DenseEncoderModel:
         """
 
         _positive_integer(batch_size, "batch_size")
+        if dist.is_available() and dist.is_initialized():
+            texts = [self._preprocess(self._passage(document)[1]) for batch in self._batches(corpus, batch_size) for document in batch]
+            return self._encode_texts(texts, self.doc_encoder, self.norm_doc, batch_size)
         batches = []
         for batch in self._batches(corpus, batch_size):
             texts = [self._preprocess(self._passage(document)[1]) for document in batch]
-            batches.append(self._encode(texts, self.doc_encoder, self.norm_doc))
+            batches.append(self._encode_texts(texts, self.doc_encoder, self.norm_doc, batch_size))
         return np.concatenate(batches) if batches else np.empty((0, self.dimension), dtype=np.float32)
 
-    def iter_encode_corpus(self, corpus, batch_size=32):
+    def iter_encode_corpus(self, corpus, batch_size):
         """Yield (document_ids, embeddings) batches, requiring a source ID.
 
         Consumes one batch at a time, without sorting, deduplicating or rewriting
         input documents. Repeated IDs remain repeated, as in the source corpus.
+        In a distributed group, all ranks supply identical ordered inputs;
+        each yielded window contains at most batch_size * world_size documents.
         """
 
         _positive_integer(batch_size, "batch_size")
-        for batch in self._batches(corpus, batch_size):
-            identifiers, texts = [], []
+        world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        for batch in self._batches(corpus, batch_size * world_size):
+            identifiers = []
             for document in batch:
-                identifier, text = self._passage(document, require_id=True)
+                identifier, _ = self._passage(document, require_id=True)
                 identifiers.append(identifier)
-                texts.append(self._preprocess(text))
-            yield identifiers, self._encode(texts, self.doc_encoder, self.norm_doc)
+            yield identifiers, self.encode_corpus(batch, batch_size=batch_size)

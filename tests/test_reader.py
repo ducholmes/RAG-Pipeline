@@ -8,9 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from rag_pipeline import Document
 from rag_pipeline.reader import QA_PROMPT_TEMPLATE, build_qa_prompt, format_context
@@ -90,7 +89,9 @@ def save_tiny_reader(path):
         bos_token_id=1, eos_token_id=2,
     ))
     model.generation_config.eos_token_id = [2, 3]
-    # Exercise greedy overrides of checkpoint sampling defaults.
+    # Exercise inherited beam settings and per-call sampling/stop overrides.
+    model.generation_config.num_beams = 2
+    model.generation_config.repetition_penalty = 1.2
     model.generation_config.do_sample = True
     model.generation_config.temperature = .7
     model.generation_config.top_p = .9
@@ -111,16 +112,21 @@ class TransformersReaderTests(unittest.TestCase):
         save_tiny_reader(cls.checkpoint)
 
     def setUp(self):
-        self.reader = TransformersReader(self.checkpoint, max_new_tokens=4, local_files_only=True)
+        self.reader = TransformersReader(self.checkpoint, device="cpu", max_new_tokens=4, local_files_only=True)
 
-    def fake_generate(self, *, input_ids, attention_mask, generation_config):
+    def fake_generate(self, *, input_ids, attention_mask, max_new_tokens, pad_token_id, eos_token_id, do_sample):
         self.assertFalse(torch.is_grad_enabled())
         self.assertTrue(torch.is_inference_mode_enabled())
         self.assertFalse(self.reader.model.training)
+        self.assertFalse(do_sample)
+        self.assertEqual(eos_token_id, 2)
+        self.assertEqual(pad_token_id, 2)
         suffix = input_ids.new_tensor([[6, 3]])  # answer followed by EOT
         return torch.cat((input_ids, suffix), dim=1)
 
-    def test_real_generation_is_greedy_and_metadata_records_effective_config(self):
+    def test_real_generation_inherits_model_config_and_metadata_records_overrides(self):
+        saved = self.reader.model.generation_config
+        before = deepcopy(saved.to_dict())
         first = self.reader.generate_answer("Who wrote it?", "Title\nalpha beta")
         second = self.reader.generate_answer("Who wrote it?", "Title\nalpha beta")
         self.assertEqual({k: v for k, v in first.items() if k != "reading_time"}, {k: v for k, v in second.items() if k != "reading_time"})
@@ -131,10 +137,13 @@ class TransformersReaderTests(unittest.TestCase):
         self.assertEqual(metadata["dtype"], "float32")
         self.assertEqual(metadata["device"], "cpu")
         self.assertFalse(metadata["generation"]["do_sample"])
-        self.assertEqual(metadata["generation"]["num_beams"], 1)
-        self.assertEqual(metadata["generation"]["eos_token_id"], [2, 3])
+        self.assertEqual(metadata["generation"]["num_beams"], 2)
+        self.assertEqual(metadata["generation"]["repetition_penalty"], 1.2)
+        self.assertEqual(metadata["generation"]["eos_token_id"], 2)
         self.assertEqual(metadata["generation"]["pad_token_id"], 2)
         self.assertEqual(metadata["tokenizer"]["chat_template"], self.reader.chat_template)
+        self.assertIs(self.reader.model.generation_config, saved)
+        self.assertEqual(saved.to_dict(), before)
         json.dumps(metadata, allow_nan=False)
 
     def test_exact_token_counts_single_special_insertion_and_decode_suffix(self):
@@ -157,19 +166,21 @@ class TransformersReaderTests(unittest.TestCase):
         self.assertEqual(actual_ids.count(tokenizer.bos_token_id), 1)
         self.assertEqual(chat.call_args.args[0], [{"role": "user", "content": build_qa_prompt(question, context)}])
 
-    def test_actual_generation_stops_on_model_eot_list(self):
-        def force_eot(hidden):
-            logits = hidden.new_full((*hidden.shape[:-1], self.reader.model.config.vocab_size), -100.)
-            logits[..., 3] = 100.
-            return logits
-        with patch.object(self.reader.model.lm_head, "forward", side_effect=force_eot):
-            result = self.reader.generate_answer("Q", "C")
-        self.assertEqual(result["output_tokens"], 1)
-        self.assertEqual(result["answer"], "")
+    def test_actual_generation_uses_tokenizer_eos_not_model_eot_list(self):
+        for token_id, expected_tokens in ((2, 1), (3, self.reader.max_new_tokens)):
+            with self.subTest(token_id=token_id):
+                def force_token(hidden):
+                    logits = hidden.new_full((*hidden.shape[:-1], self.reader.model.config.vocab_size), -100.)
+                    logits[..., token_id] = 100.
+                    return logits
+                with patch.object(self.reader.model.lm_head, "forward", side_effect=force_token):
+                    result = self.reader.generate_answer("Q", "C")
+                self.assertEqual(result["output_tokens"], expected_tokens)
+                self.assertEqual(result["answer"], "")
 
     def test_custom_prompt_and_empty_context(self):
         reader = TransformersReader(
-            self.checkpoint, max_new_tokens=2, local_files_only=True,
+            self.checkpoint, device="cpu", max_new_tokens=2, local_files_only=True,
             prompt_template="custom\n{context}\n{question}",
         )
         with patch.object(reader.model, "generate", side_effect=self.fake_generate), patch.object(reader.tokenizer, "apply_chat_template", wraps=reader.tokenizer.apply_chat_template) as chat:
@@ -182,7 +193,7 @@ class TransformersReaderTests(unittest.TestCase):
             for question, context in (("", "C"), (" ", "C"), (None, "C"), ("Q", None)):
                 with self.subTest(question=question, context=context), self.assertRaises(ValueError):
                     self.reader.generate_answer(question, context)
-            self.reader.max_context_length = 5
+            self.reader.tokenizer.model_max_length = 5
             with self.assertRaisesRegex(ValueError, "not truncated"):
                 self.reader.generate_answer("Q", "alpha " * 30)
             generate.assert_not_called()
@@ -211,30 +222,28 @@ class TransformersReaderTests(unittest.TestCase):
 
     def test_invalid_runtime_choices_fail_before_loading(self):
         cases = [
-            {"dtype": "float16"}, {"dtype": "bfloat16"}, {"device": "mps"}, {"device": "bad"},
             {"max_new_tokens": 0}, {"max_new_tokens": True}, {"prompt_template": "{question}"},
         ]
         with patch.object(reader_module.AutoConfig, "from_pretrained", side_effect=AssertionError("unexpected load")):
             for options in cases:
                 with self.subTest(options=options), self.assertRaises(ValueError):
                     TransformersReader(self.checkpoint, **options)
-            with patch.object(torch.cuda, "is_available", return_value=False), self.assertRaisesRegex(ValueError, "CUDA"):
-                TransformersReader(self.checkpoint, device="cuda:0")
 
-    def test_missing_chat_template_and_context_limit_fail_before_weights(self):
+    def test_missing_chat_template_fails_but_unknown_context_limit_is_allowed(self):
         tokenizer = deepcopy(self.reader.tokenizer)
         tokenizer.chat_template = None
         with patch.object(reader_module.AutoTokenizer, "from_pretrained", return_value=tokenizer), patch.object(reader_module.AutoModelForCausalLM, "from_pretrained") as load:
             with self.assertRaisesRegex(ValueError, "chat template"):
-                TransformersReader(self.checkpoint)
+                TransformersReader(self.checkpoint, device="cpu")
             load.assert_not_called()
-        config = SimpleNamespace(is_encoder_decoder=False, max_position_embeddings=None, _commit_hash=None)
         tokenizer.chat_template = self.reader.chat_template
         tokenizer.model_max_length = 10**30
-        with patch.object(reader_module.AutoConfig, "from_pretrained", return_value=config), patch.object(reader_module.AutoTokenizer, "from_pretrained", return_value=tokenizer), patch.object(reader_module.AutoModelForCausalLM, "from_pretrained") as load:
-            with self.assertRaisesRegex(ValueError, "finite context length"):
-                TransformersReader(self.checkpoint)
-            load.assert_not_called()
+        with patch.object(self.reader.model.config, "n_positions", None), patch.object(reader_module.AutoTokenizer, "from_pretrained", return_value=tokenizer), patch.object(reader_module.AutoModelForCausalLM, "from_pretrained", return_value=self.reader.model):
+            reader = TransformersReader(self.checkpoint, device="cpu", local_files_only=True)
+            self.assertIsNone(reader.max_context_length)
+            self.assertIsNone(reader.metadata["max_context_length"])
+            with patch.object(reader.model, "generate", side_effect=self.fake_generate):
+                self.assertEqual(reader.generate_answer("Q", "C")["answer"], "answer")
 
     def test_hub_revision_is_pinned_for_tokenizer_and_weights(self):
         config = deepcopy(self.reader.model.config)
@@ -242,7 +251,7 @@ class TransformersReaderTests(unittest.TestCase):
         tokenizer = deepcopy(self.reader.tokenizer)
         tokenizer.init_kwargs["_commit_hash"] = "abc123"
         with patch.object(reader_module.AutoConfig, "from_pretrained", return_value=config) as config_load, patch.object(reader_module.AutoTokenizer, "from_pretrained", return_value=tokenizer) as tokenizer_load, patch.object(reader_module.AutoModelForCausalLM, "from_pretrained", return_value=self.reader.model) as model_load:
-            reader = TransformersReader("org/model", revision="branch", cache_dir="cache", local_files_only=True)
+            reader = TransformersReader("org/model", device="cpu", revision="branch", cache_dir="cache", local_files_only=True)
         self.assertEqual(config_load.call_args.kwargs["revision"], "branch")
         for call in (tokenizer_load.call_args, model_load.call_args):
             self.assertEqual(call.kwargs["revision"], "abc123")
@@ -251,18 +260,27 @@ class TransformersReaderTests(unittest.TestCase):
         self.assertEqual(reader.metadata["requested_revision"], "branch")
         self.assertEqual(reader.metadata["resolved_revision"], "abc123")
 
-    def test_cuda_dtype_selection_with_simulated_device(self):
+    def test_exit_device_map_dtype_selection_and_all_gpu_sync(self):
         # This checks routing only. It does not run CUDA kernels.
-        for dtype in ("float32", "float16"):
-            with self.subTest(dtype=dtype):
-                model = Mock(generation_config=self.reader.generation_config)
-                with patch.object(torch.cuda, "is_available", return_value=True), patch.object(torch.cuda, "device_count", return_value=1), patch.object(reader_module.AutoModelForCausalLM, "from_pretrained", return_value=model) as load:
-                    reader = TransformersReader(self.checkpoint, device="cuda:0", dtype=dtype, local_files_only=True)
-                self.assertEqual(load.call_args.kwargs["torch_dtype"], getattr(torch, dtype))
-                model.to.assert_called_once_with(torch.device("cuda:0"))
-                with patch.object(torch.cuda, "synchronize") as synchronize:
+        for device in (None, "cpu", "cuda:0"):
+            with self.subTest(device=device):
+                model = Mock()
+                model.parameters.return_value = iter([torch.empty(1)])
+                with patch.object(reader_module.AutoModelForCausalLM, "from_pretrained", return_value=model) as load:
+                    options = {} if device is None else {"device": device}
+                    reader = TransformersReader(self.checkpoint, local_files_only=True, **options)
+                self.assertEqual(load.call_args.kwargs["device_map"], "auto" if device is None else {"": device})
+                if device == "cpu":
+                    self.assertNotIn("torch_dtype", load.call_args.kwargs)
+                else:
+                    self.assertEqual(load.call_args.kwargs["torch_dtype"], torch.float16)
+                model.to.assert_not_called()
+                with patch.object(torch.cuda, "is_available", return_value=True), patch.object(torch.cuda, "device_count", return_value=2), patch.object(torch.cuda, "synchronize") as synchronize:
                     reader._synchronize_cuda()
-                synchronize.assert_called_once_with(torch.device("cuda:0"))
+                self.assertEqual(synchronize.call_args_list, [call(0), call(1)])
+                with patch.object(torch.cuda, "is_available", return_value=False), patch.object(torch.cuda, "synchronize") as synchronize:
+                    reader._synchronize_cuda()
+                synchronize.assert_not_called()
 
     def test_import_from_other_project_without_index_dependencies(self):
         code = """
@@ -272,7 +290,7 @@ import sys, importlib.util
 find_spec = importlib.util.find_spec
 importlib.util.find_spec = lambda name, *args, **kwargs: None if name.split('.')[0] == 'faiss' else find_spec(name, *args, **kwargs)
 from rag_pipeline.reader import TransformersReader
-reader = TransformersReader(sys.argv[1], max_new_tokens=2, local_files_only=True)
+reader = TransformersReader(sys.argv[1], device="cpu", max_new_tokens=2, local_files_only=True)
 result = reader.generate_answer('Q', '')
 assert result['context_tokens'] == 0
 assert 'faiss' not in sys.modules
@@ -282,11 +300,11 @@ assert 'faiss' not in sys.modules
 
     @unittest.skipUnless(HAS_READER and torch.cuda.is_available(), "requires real CUDA")
     def test_real_cuda_generation(self):
-        for dtype in ("float32", "float16"):
-            reader = TransformersReader(self.checkpoint, device="cuda:0", dtype=dtype, max_new_tokens=2, local_files_only=True)
-            result = reader.generate_answer("Q", "alpha")
-            self.assertGreaterEqual(result["reading_time"], 0)
-            self.assertEqual(reader.metadata["device"], "cuda:0")
+        reader = TransformersReader(self.checkpoint, device="cuda:0", max_new_tokens=2, local_files_only=True)
+        result = reader.generate_answer("Q", "alpha")
+        self.assertGreaterEqual(result["reading_time"], 0)
+        self.assertEqual(reader.metadata["device"], "cuda:0")
+        self.assertEqual(reader.metadata["dtype"], "float16")
 
 
 if __name__ == "__main__":

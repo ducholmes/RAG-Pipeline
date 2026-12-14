@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
@@ -49,6 +49,10 @@ class FakeEncoder:
             self.encoded_ids.extend(ids)
             yield ids, vectors
             batches += 1
+
+    def encode_corpus(self, corpus, batch_size):
+        batches = [vectors for _, vectors in self.iter_encode_corpus(corpus, batch_size)]
+        return np.concatenate(batches) if batches else np.empty((0, self.dimension), dtype=np.float32)
 
 
 @unittest.skipUnless(HAS_NUMPY, "install the retrieval extra to test embedding storage")
@@ -114,6 +118,30 @@ class EmbeddingTests(unittest.TestCase):
             self.assertEqual(payload_ids, ids[:2])
             np.testing.assert_array_equal(payload_vectors, vectors[:2])
             break
+        group = Mock()
+        group.get_rank.return_value = 0
+        group.get_world_size.return_value = 2
+        distributed_output = self.root / "distributed"
+        with patch.object(storage, "_distributed_context", return_value=group):
+            embed_passages(FakeEncoder(), self.source, distributed_output, batch_size=3, passages_per_file=2)
+        actual_ids, actual_vectors = self.flatten(distributed_output)
+        self.assertEqual(actual_ids, ids)
+        np.testing.assert_array_equal(actual_vectors, vectors)
+        commands = [call.args[0][0] for call in group.broadcast_object_list.call_args_list]
+        self.assertEqual([command for command, _ in commands], ["batch", "batch", "done"])
+        self.assertEqual([len(payload) for command, payload in commands if command == "batch"], [6, 2])
+        manifest = self.manifest(distributed_output)
+        self.assertEqual(manifest["config"]["world_size"], 2)
+        self.assertEqual(manifest["sessions"][0]["batch_size"], 3)
+        self.assertEqual(manifest["sessions"][0]["world_size"], 2)
+        before = (distributed_output / "manifest.json").read_bytes()
+        with patch.object(storage, "_distributed_context", return_value=group):
+            embed_passages(FakeEncoder(), self.source, distributed_output, batch_size=3, passages_per_file=2, resume=True)
+        self.assertEqual((distributed_output / "manifest.json").read_bytes(), before)
+        group.get_world_size.return_value = 3
+        with patch.object(storage, "_distributed_context", return_value=group), self.assertRaisesRegex(EmbeddingError, "matching"):
+            embed_passages(FakeEncoder(), self.source, distributed_output, batch_size=3, passages_per_file=2, resume=True)
+        self.assertEqual((distributed_output / "manifest.json").read_bytes(), before)
 
     def test_boundaries_partial_file_limit_and_short_source(self):
         for file_size, limit, expected in ((5, 7, [5, 2]), (1, None, [1] * 8), (20, 99, [8]), (10, 1, [1])):
@@ -172,6 +200,15 @@ class EmbeddingTests(unittest.TestCase):
         self.generate(resume=True)
         self.assertEqual(self.manifest()["total_passages"], 8)
         self.assertFalse((self.output / "passages_00000.pkl.part").exists())
+        group = Mock()
+        group.get_rank.return_value = 0
+        group.get_world_size.return_value = 2
+        with patch.object(storage, "_distributed_context", return_value=group), patch.object(storage.pickle, "dump", side_effect=broken_dump), self.assertRaises(KeyboardInterrupt):
+            embed_passages(FakeEncoder(), self.source, self.root / "failed-distributed", batch_size=3, passages_per_file=2)
+        command, payload = group.broadcast_object_list.call_args.args[0][0]
+        self.assertEqual(command, "error")
+        self.assertIn("KeyboardInterrupt", payload)
+        self.assertFalse(self.manifest(self.root / "failed-distributed")["complete"])
 
     def test_interrupt_after_payload_rename_before_manifest_commit(self):
         write = storage._write_manifest
@@ -234,6 +271,27 @@ class EmbeddingTests(unittest.TestCase):
         self.generate(encoder, resume=True)
         self.assertEqual(encoder.encoded_ids, [])
         self.assertEqual((self.output / "manifest.json").read_bytes(), before)
+        group = Mock()
+        group.get_rank.return_value = 1
+        group.get_world_size.return_value = 2
+        documents = list(storage._source_documents(self.source, 1, 0, False))
+        worker_output = self.root / "worker-only"
+        messages = iter([("batch", documents), ("done", str(worker_output / "manifest.json"))])
+        def receive(message, src):
+            self.assertEqual(src, 0)
+            message[0] = next(messages)
+        group.broadcast_object_list.side_effect = receive
+        worker = FakeEncoder()
+        with patch.object(storage, "_distributed_context", return_value=group), patch.object(storage, "_write_embeddings", side_effect=AssertionError("worker attempted file I/O")):
+            path = embed_passages(worker, self.root / "missing-corpus", worker_output, batch_size=3)
+        self.assertEqual(path, worker_output / "manifest.json")
+        self.assertEqual(worker.encoded_ids, ["000"])
+        self.assertFalse(worker_output.exists())
+        messages = iter([("batch", documents), ("error", "writer failed")])
+        with patch.object(storage, "_distributed_context", return_value=group), self.assertRaisesRegex(EmbeddingError, "writer failed") as raised:
+            embed_passages(FakeEncoder(fail_after_batches=0), self.root / "missing-corpus", worker_output, batch_size=3)
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        self.assertFalse(worker_output.exists())
 
     def test_resume_rejects_changed_source_config_and_runtime_before_encoding(self):
         self.generate()
@@ -392,7 +450,7 @@ assert not {'torch', 'transformers'} & sys.modules.keys()
         command = [
             sys.executable, str(script), "--passages", str(self.source),
             "--output_dir", str(self.output), "--model_name_or_path", str(checkpoint),
-            "--device", "cpu", "--local_files_only", "--passage_maxlength", "16",
+            "--device", "cpu", "--passage_maxlength", "16",
             "--per_gpu_batch_size", "3", "--passages_per_file", "2", "--limit", "7",
         ]
         result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)

@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from numbers import Integral
 
 from ..types import Document
+from . import DEFAULT_BATCH_SIZE
 
 
 class DenseRetriever:
@@ -28,13 +29,11 @@ class DenseRetriever:
         self.corpus_metadata = None
 
     @classmethod
-    def from_index(cls, index_dir, passages, *, encoder_device="cpu", encoder_dtype="float32",
-                   index_device="cpu", use_float16=False, cache_dir=None, local_files_only=False):
+    def from_index(cls, index_dir, passages, *, encoder_device="cpu", index_device="cpu", use_float16=False):
         """Load a verified artifact/corpus and its recorded query encoder."""
         from .loading import load_from_index
-        return load_from_index(index_dir, passages, encoder_device=encoder_device, encoder_dtype=encoder_dtype,
-                               index_device=index_device, use_float16=use_float16,
-                               cache_dir=cache_dir, local_files_only=local_files_only)
+        return load_from_index(index_dir, passages, encoder_device=encoder_device,
+                               index_device=index_device, use_float16=use_float16)
 
     @property
     def metadata(self):
@@ -54,7 +53,7 @@ class DenseRetriever:
     def __exit__(self, *args):
         self.close()
 
-    def retrieve(self, questions: Sequence[str], top_k=20, batch_size=32) -> list[list[Document]]:
+    def retrieve(self, questions: Sequence[str], top_k=20, batch_size=DEFAULT_BATCH_SIZE) -> list[list[Document]]:
         """Retrieve a list of passages per question; an empty sequence returns [].
 
         A single string is not a batch. Questions must be nonblank strings.

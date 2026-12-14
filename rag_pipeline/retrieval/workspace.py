@@ -12,6 +12,7 @@ import numpy as np
 from .._artifacts import file_info, input_metadata, runtime_versions, staged_files, write_json
 from .._resources import check_memory, check_disk
 from ..data import iter_qa
+from . import DEFAULT_BATCH_SIZE
 from .index import _positive_int
 
 
@@ -19,7 +20,7 @@ def _save(connection, state):
     connection.execute("INSERT OR REPLACE INTO metadata VALUES ('state',?)", (json.dumps(state, allow_nan=False),))
 
 
-def retrieve_to_file(retriever, questions_path, output_path, *, top_k=20, batch_size=32,
+def retrieve_to_file(retriever, questions_path, output_path, *, top_k=20, batch_size=DEFAULT_BATCH_SIZE,
                      work_dir=None, resume=False, memory_budget_mb=None):
     """Search each shard once for all query batches, returning the JSONL path.
 

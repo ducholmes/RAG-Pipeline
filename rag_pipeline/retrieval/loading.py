@@ -38,7 +38,7 @@ def _embedding_metadata(index_metadata):
     return embedding
 
 
-def _load_encoder(metadata, *, device, dtype, cache_dir, local_files_only):
+def _load_encoder(metadata, *, device):
     from rag_pipeline.retrieval import DenseEncoderModel, load_retriever
 
     try:
@@ -47,14 +47,12 @@ def _load_encoder(metadata, *, device, dtype, cache_dir, local_files_only):
         name = query["model_name"]
         if not isinstance(name, str) or not name.strip():
             raise ValueError("query model_name is missing")
-        if tokenizer["tokenizer_name"] != name:
-            raise ValueError("CLI requires the tokenizer saved with the query checkpoint")
+        if not isinstance(tokenizer["tokenizer_name"], str) or not tokenizer["tokenizer_name"].strip():
+            raise ValueError("tokenizer_name is missing")
         for field in ("requested_revision", "resolved_revision"):
             for identity in (query, tokenizer):
                 if identity[field] is not None and not isinstance(identity[field], str):
                     raise ValueError(f"invalid {field}")
-        if tokenizer["resolved_revision"] != query["resolved_revision"]:
-            raise ValueError("query model and tokenizer revisions differ")
         if query["pooling"] not in {"average", "cls"}:
             raise ValueError("unsupported query pooling")
         if type(query["dimension"]) is not int or query["dimension"] < 1:
@@ -66,30 +64,32 @@ def _load_encoder(metadata, *, device, dtype, cache_dir, local_files_only):
             raise ValueError("invalid max_length")
         if any(type(value) is not bool for key, value in options.items() if key != "max_length"):
             raise ValueError("encoder preprocessing flags must be booleans")
-        if metadata["padding_side"] != "right" or metadata["truncation_side"] != "right":
-            raise ValueError("only right padding/truncation are supported")
+        if any(metadata[field] not in {"left", "right"} for field in ("padding_side", "truncation_side")):
+            raise ValueError("unsupported padding/truncation side")
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(f"index has unsupported or missing encoder metadata: {error}") from error
-    model, tokenizer, _ = load_retriever(
-        name, pooling=query["pooling"],
-        revision=query["resolved_revision"] or query["requested_revision"],
-        cache_dir=cache_dir, device=device, dtype=dtype, local_files_only=local_files_only,
-    )
-    encoder = DenseEncoderModel(model, tokenizer=tokenizer, **options)
+    model, tokenizer, _ = load_retriever(name, device=device)
+    model.eval()
+    encoder = DenseEncoderModel(model, doc_encoder=model, tokenizer=tokenizer, **options)
     if encoder.dimension != query["dimension"]:
         raise ValueError("loaded query model dimension differs from saved encoder metadata")
     actual = encoder.metadata
-    if query["resolved_revision"] is not None and (
-        actual["query_encoder"]["resolved_revision"] != query["resolved_revision"]
-        or actual["tokenizer"]["resolved_revision"] != query["resolved_revision"]
-    ):
-        raise ValueError("loaded query model/tokenizer revision differs from the saved revision")
+    if actual["query_encoder"]["pooling"] != query["pooling"]:
+        raise ValueError("loaded query pooling differs from saved encoder metadata")
+    if actual["tokenizer"]["tokenizer_name"] != metadata["tokenizer"]["tokenizer_name"]:
+        raise ValueError("loaded tokenizer differs from saved encoder metadata")
+    for field in ("padding_side", "truncation_side"):
+        if actual[field] != metadata[field]:
+            raise ValueError(f"loaded {field} differs from saved encoder metadata")
+    for component in ("query_encoder", "tokenizer"):
+        saved_revision = metadata[component]["resolved_revision"]
+        if saved_revision is not None and actual[component]["resolved_revision"] != saved_revision:
+            raise ValueError("loaded query model/tokenizer revision differs from the saved revision")
     return encoder
 
 
 
-def load_from_index(index_dir, passages, *, encoder_device="cpu", encoder_dtype="float32",
-                    index_device="cpu", use_float16=False, cache_dir=None, local_files_only=False):
+def load_from_index(index_dir, passages, *, encoder_device="cpu", index_device="cpu", use_float16=False):
     from .index import Indexer, _read_index_manifest
     from .retriever import DenseRetriever
 
@@ -106,8 +106,7 @@ def load_from_index(index_dir, passages, *, encoder_device="cpu", encoder_dtype=
         try:
             sharded = ShardedIndex(directory, store, device=index_device)
             embedding = _embedding_metadata(sharded.metadata)
-            encoder = _load_encoder(embedding["encoder"], device=encoder_device, dtype=encoder_dtype,
-                                    cache_dir=cache_dir, local_files_only=local_files_only)
+            encoder = _load_encoder(embedding["encoder"], device=encoder_device)
             retriever = DenseRetriever(encoder, sharded, store)
             retriever.corpus_metadata = store.identity
             return retriever
@@ -115,7 +114,8 @@ def load_from_index(index_dir, passages, *, encoder_device="cpu", encoder_dtype=
             store.close()
             raise
     manifest = _read_index_manifest(directory)
-    index = Indexer(manifest["dimension"], device=index_device, use_float16=use_float16)
+    index = Indexer(manifest["dimension"], manifest.get("n_subquantizers", 0), manifest.get("n_bits", 8),
+                    device=index_device, use_float16=use_float16)
     index.deserialize_from(directory)
     embedding = _embedding_metadata(index.metadata)
     corpus = Path(passages)
@@ -133,8 +133,7 @@ def load_from_index(index_dir, passages, *, encoder_device="cpu", encoder_dtype=
         raise ValueError("loaded passage count differs from the embedding manifest")
     if any(identifier not in loaded for identifier in index.index_id_to_db_id):
         raise ValueError("index contains passage IDs missing from the corpus")
-    encoder = _load_encoder(embedding["encoder"], device=encoder_device, dtype=encoder_dtype,
-                            cache_dir=cache_dir, local_files_only=local_files_only)
+    encoder = _load_encoder(embedding["encoder"], device=encoder_device)
     retriever = DenseRetriever(encoder, index, loaded)
     retriever.corpus_metadata = {"path": str(corpus.resolve()), **info, "limit": source["limit"]}
     return retriever

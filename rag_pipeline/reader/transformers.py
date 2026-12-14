@@ -1,8 +1,8 @@
-"""Single-device causal LM reader with explicit precision and wall-clock timing.
+"""Causal LM reader with EXIT-compatible loading, generation and timing.
 
 Generation and timing follow EXIT-RAG/exit_rag.py::generate_answer. Added:
-configurable QA templates, single special-token insertion, EOS/EOT preservation,
-token counts, revision metadata, and CPU/CUDA precision selection.
+configurable QA templates, single special-token insertion, token counts,
+and revision metadata.
 """
 
 from numbers import Integral
@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 
 import torch
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from .prompts import QA_PROMPT_TEMPLATE, _validate_template, build_qa_prompt
 
@@ -19,32 +19,12 @@ class TransformersReader:
     """Generate one answer at a time from an already assembled context string."""
 
     def __init__(
-        self, model_name_or_path, *, device="cpu", dtype="float32", max_new_tokens=100,
+        self, model_name_or_path, *, device=None, max_new_tokens=100,
         prompt_template=QA_PROMPT_TEMPLATE, revision=None, cache_dir=None, local_files_only=False,
     ):
         if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, Integral) or max_new_tokens < 1:
             raise ValueError("max_new_tokens must be a positive integer")
         _validate_template(prompt_template)
-        if dtype not in {"float32", "float16"}:
-            raise ValueError("dtype must be 'float32' or 'float16'")
-        try:
-            selected = torch.device(device)
-        except (TypeError, RuntimeError) as error:
-            raise ValueError("device must be CPU or CUDA") from error
-        if selected.type not in {"cpu", "cuda"}:
-            raise ValueError("device must be CPU or CUDA")
-        if dtype == "float16" and selected.type != "cuda":
-            raise ValueError("float16 requires a CUDA device; use float32 on CPU")
-        if selected.type == "cuda":
-            if not torch.cuda.is_available():
-                raise ValueError("CUDA was requested but is not available")
-            number = torch.cuda.current_device() if selected.index is None else selected.index
-            if number >= torch.cuda.device_count():
-                raise ValueError(f"CUDA device {number} is not available")
-            selected = torch.device("cuda", number)
-        else:
-            selected = torch.device("cpu")
-        self.device = selected
         self.max_new_tokens = int(max_new_tokens)
         self.prompt_template = prompt_template
         self.model_name = str(model_name_or_path)
@@ -68,37 +48,27 @@ class TransformersReader:
             raise ValueError("reader tokenizer must provide a chat template") from error
         if not isinstance(self.chat_template, str) or not self.chat_template.strip():
             raise ValueError("reader tokenizer must provide a chat template")
-        limits = [getattr(config, "max_position_embeddings", None), self.tokenizer.model_max_length]
-        limits = [int(value) for value in limits if isinstance(value, Integral) and not isinstance(value, bool) and 0 < value < 10**9]
-        if not limits:
-            raise ValueError("reader model/tokenizer must specify a finite context length")
-        self.max_context_length = min(limits)
+        reader_kwargs = {"device_map": "auto" if device is None else {"": device}}
+        if device is None or not str(device).startswith("cpu"):
+            reader_kwargs["torch_dtype"] = torch.float16
         self.model = AutoModelForCausalLM.from_pretrained(
-            self.model_name, config=config, torch_dtype={"float32": torch.float32, "float16": torch.float16}[dtype],
-            **source,
+            self.model_name, config=config, **source, **reader_kwargs,
         )
-        self.model.to(self.device)
         self.model.eval()
-        # Use a fresh greedy config, retaining the model's EOS/EOT list rather
-        # than replacing it with the tokenizer's single EOS ID.
-        saved = self.model.generation_config
-        eos = saved.eos_token_id if saved.eos_token_id is not None else self.tokenizer.eos_token_id
-        pad = saved.pad_token_id if saved.pad_token_id is not None else self.tokenizer.pad_token_id
-        if pad is None:
-            pad = eos[0] if isinstance(eos, (list, tuple)) and eos else eos
-        if pad is None:
-            raise ValueError("reader needs a pad or EOS token ID")
         if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token_id = pad
-        self.generation_config = GenerationConfig(
-            do_sample=False, num_beams=1, num_return_sequences=1,
-            max_new_tokens=self.max_new_tokens, use_cache=True,
-            bos_token_id=saved.bos_token_id, eos_token_id=eos, pad_token_id=pad,
-        )
-        # Recent Transformers fills default-valued fields from the model's
-        # checkpoint config, even with an explicit GenerationConfig. Make our
-        # owned model's defaults agree, so sampling cannot be re-enabled.
-        self.model.generation_config = self.generation_config
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.device = next(self.model.parameters()).device
+
+    @property
+    def max_context_length(self):
+        limits = []
+        model_limit = getattr(self.model.config, "max_position_embeddings", None)
+        if isinstance(model_limit, int) and model_limit > 0:
+            limits.append(model_limit)
+        tokenizer_limit = getattr(self.tokenizer, "model_max_length", None)
+        if isinstance(tokenizer_limit, int) and 0 < tokenizer_limit < 10**9:
+            limits.append(tokenizer_limit)
+        return min(limits) if limits else None
 
     @property
     def metadata(self) -> dict:
@@ -116,12 +86,20 @@ class TransformersReader:
             "device": str(parameter.device), "dtype": str(parameter.dtype).removeprefix("torch."),
             "max_context_length": self.max_context_length, "max_new_tokens": self.max_new_tokens,
             "prompt_template": self.prompt_template,
-            "generation": self.generation_config.to_dict(),
+            "generation": {
+                **self.model.generation_config.to_dict(),
+                "max_new_tokens": self.max_new_tokens,
+                "pad_token_id": self.tokenizer.pad_token_id,
+                "eos_token_id": self.tokenizer.eos_token_id,
+                "do_sample": False,
+            },
         }
 
-    def _synchronize_cuda(self):
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+    @staticmethod
+    def _synchronize_cuda():
+        if torch.cuda.is_available():
+            for device_index in range(torch.cuda.device_count()):
+                torch.cuda.synchronize(device_index)
 
     def generate_answer(self, question: str, context: str) -> dict:
         """Return answer, three token counts, and reading_time in seconds.
@@ -147,17 +125,21 @@ class TransformersReader:
         )
         prompt_tokens = inputs.input_ids.shape[1]
         required = prompt_tokens + self.max_new_tokens
-        if required > self.max_context_length:
+        reader_limit = self.max_context_length
+        if reader_limit is not None and required > reader_limit:
             raise ValueError(
                 f"reader prompt plus max_new_tokens requires {required} tokens, "
-                f"exceeding the reader limit of {self.max_context_length}; context was not truncated"
+                f"exceeding the reader limit of {reader_limit}; context was not truncated"
             )
         inputs = inputs.to(self.device)
         self.model.eval()
         with torch.inference_mode():
             outputs = self.model.generate(
                 input_ids=inputs.input_ids, attention_mask=inputs.attention_mask,
-                generation_config=self.generation_config,
+                max_new_tokens=self.max_new_tokens,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+                do_sample=False,
             )
         self._synchronize_cuda()
         generated = outputs[0, prompt_tokens:]

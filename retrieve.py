@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 
+from rag_pipeline.retrieval import DEFAULT_BATCH_SIZE
 logger = logging.getLogger(__name__)
 
 
@@ -53,13 +54,10 @@ def main(argv=None):
     parser.add_argument("--questions", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--top_k", type=_positive_int, default=20)
-    parser.add_argument("--batch_size", type=_positive_int, default=32)
+    parser.add_argument("--batch_size", type=_positive_int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--encoder_device", default="cpu")
-    parser.add_argument("--encoder_dtype", choices=("float32", "float16"), default="float32")
     parser.add_argument("--index_device", default="cpu")
     parser.add_argument("--use_float16", action="store_true")
-    parser.add_argument("--cache_dir")
-    parser.add_argument("--local_files_only", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--work_dir")
     parser.add_argument("--memory_budget_mb", type=float)
@@ -81,8 +79,7 @@ def main(argv=None):
         info, provenance = file_info(questions), input_metadata(questions)
         retriever = DenseRetriever.from_index(
             args.index_dir, args.passages, encoder_device=args.encoder_device,
-            encoder_dtype=args.encoder_dtype, index_device=args.index_device,
-            use_float16=args.use_float16, cache_dir=args.cache_dir, local_files_only=args.local_files_only,
+            index_device=args.index_device, use_float16=args.use_float16,
         )
         if getattr(retriever.index, "is_sharded", False):
             from rag_pipeline.retrieval import retrieve_to_file

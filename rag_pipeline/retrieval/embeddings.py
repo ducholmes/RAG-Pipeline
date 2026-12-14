@@ -8,6 +8,7 @@ Pickle inputs must be artifacts produced locally or obtained from a trusted sour
 from contextlib import closing
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
+from itertools import islice
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 import pickle
 import re
 import subprocess
+import sys
 from typing import Iterator
 
 import numpy as np
@@ -22,6 +24,7 @@ import numpy as np
 from ..data import iter_corpus, SQLitePassageStore
 from .._resources import check_memory, check_disk
 from ..data._io import file_sha256
+from . import DEFAULT_BATCH_SIZE
 
 
 logger = logging.getLogger(__name__)
@@ -242,17 +245,92 @@ def _source_documents(source, limit, start_row, sqlite_source):
             yield from corpus
 
 
+def _distributed_context():
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed
+    return None
+
+
+def _embedding_worker(encoder, batch_size, distributed):
+    error = None
+    while True:
+        message = [None]
+        distributed.broadcast_object_list(message, src=0)
+        command, payload = message[0]
+        if command == "batch":
+            try:
+                encoder.encode_corpus(payload, batch_size=batch_size)
+            except Exception as caught:
+                # The encoder reports rank errors collectively; wait for rank 0's stop.
+                error = caught
+        elif command == "error":
+            raise EmbeddingError(payload) from error
+        elif command == "done":
+            if error is not None:
+                raise EmbeddingError("worker encoding failed") from error
+            return Path(payload)
+        else:
+            raise EmbeddingError(f"unknown embedding worker command: {command}")
+
+
+def _distributed_batches(encoder, corpus, batch_size, distributed):
+    iterator = iter(corpus)
+    while batch := list(islice(iterator, batch_size * distributed.get_world_size())):
+        distributed.broadcast_object_list([("batch", batch)], src=0)
+        embeddings = encoder.encode_corpus(batch, batch_size=batch_size)
+        yield [document.id for document in batch], embeddings
+
+
 def embed_passages(
     encoder,
     corpus_path: str | Path,
     output_dir: str | Path,
     *,
-    batch_size: int = 32,
+    batch_size: int = DEFAULT_BATCH_SIZE,
     passages_per_file: int = 100000,
     prefix: str = "passages",
     limit: int | None = None,
     resume: bool = False,
     memory_budget_mb: float | None = None,
+) -> Path:
+    """Stream embeddings; initialized distributed groups use rank 0 as sole writer.
+
+    All ranks must call this function with the same encoder and options.
+    batch_size is per rank; each streaming window holds at most batch_size *
+    world_size passages. Model inference/gather uses all ranks; only rank 0
+    opens the corpus or artifacts and reports completion or I/O failure.
+    """
+    distributed = _distributed_context()
+    if distributed is not None and distributed.get_rank() != 0:
+        return _embedding_worker(encoder, batch_size, distributed)
+    try:
+        result = _write_embeddings(
+            encoder, corpus_path, output_dir, batch_size=batch_size,
+            passages_per_file=passages_per_file, prefix=prefix, limit=limit,
+            resume=resume, memory_budget_mb=memory_budget_mb, distributed=distributed,
+        )
+    except BaseException as error:
+        if distributed is not None:
+            distributed.broadcast_object_list([("error", f"{type(error).__name__}: {error}")], src=0)
+        raise
+    if distributed is not None:
+        distributed.broadcast_object_list([("done", str(result))], src=0)
+    return result
+
+
+def _write_embeddings(
+    encoder,
+    corpus_path: str | Path,
+    output_dir: str | Path,
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    passages_per_file: int = 100000,
+    prefix: str = "passages",
+    limit: int | None = None,
+    resume: bool = False,
+    memory_budget_mb: float | None = None,
+    distributed=None,
 ) -> Path:
     """Stream corpus encoding into bounded pickle files and a commit manifest.
 
@@ -266,6 +344,7 @@ def embed_passages(
     _check_prefix(prefix)
     if limit is not None:
         _positive_integer(limit, "limit")
+    world_size = distributed.get_world_size() if distributed is not None else 1
     directory = Path(output_dir)
     manifest_path = directory / "manifest.json"
     if resume:
@@ -295,7 +374,7 @@ def embed_passages(
     encoder_metadata = json.loads(json.dumps(encoder.metadata, allow_nan=False))
     dimension = encoder.dimension
     _positive_integer(dimension, "dimension")
-    check_memory(int(passages_per_file * dimension * 5 + batch_size * dimension * 8), memory_budget_mb)
+    check_memory(int(passages_per_file * dimension * 5 + batch_size * world_size * dimension * 8), memory_budget_mb)
     if sqlite_source:
         selected_rows = min(store_identity["rows"], limit) if limit is not None else store_identity["rows"]
         committed_rows = manifest["total_passages"] if resume else 0
@@ -306,16 +385,18 @@ def embed_passages(
         "prefix": prefix,
         "dimension": dimension,
         "output_dtype": "float32",
+        "world_size": world_size,
     }
     runtime = _runtime_versions()
     if resume:
         same_source = all(manifest["source"].get(key) == source_metadata[key] for key in ("sha256", "size_bytes", "limit"))
         same_encoder = manifest["encoder"] == encoder_metadata
-        same_config = manifest["config"] == config
+        saved_config = {"world_size": 1, **manifest["config"]}
+        same_config = saved_config == config
         if sqlite_source:
             same_source = same_source and manifest["source"].get("store") == store_identity
             same_encoder = _semantic_encoder(manifest["encoder"]) == _semantic_encoder(encoder_metadata)
-            same_config = all(manifest["config"].get(key) == value for key, value in config.items() if key != "batch_size")
+            same_config = all(saved_config.get(key) == value for key, value in config.items() if key != "batch_size" or world_size > 1)
         if not same_source or not same_encoder or not same_config or manifest["runtime"] != runtime:
             raise EmbeddingError("resume requires matching corpus, encoder configuration, file settings and library versions")
         for ids, embeddings in iter_embeddings(directory, allow_incomplete=True):
@@ -343,19 +424,25 @@ def embed_passages(
         }
         _write_manifest(manifest_path, manifest)
 
-    if sqlite_source:
-        manifest.setdefault("sessions", []).append({"at_utc": _now(), "batch_size": batch_size, "encoder": encoder_metadata, "runtime": runtime})
+    if sqlite_source or distributed is not None:
+        manifest.setdefault("sessions", []).append({
+            "at_utc": _now(), "batch_size": batch_size, "world_size": world_size,
+            "partition_scope": "streaming_window", "encoder": encoder_metadata, "runtime": runtime,
+        })
         _write_manifest(manifest_path, manifest)
 
     buffer = None
     buffered_ids = []
     buffered = 0
     with closing(_source_documents(source, limit, manifest["total_passages"], sqlite_source)) as corpus:
-        batches = encoder.iter_encode_corpus(corpus, batch_size=batch_size)
+        batches = (
+            _distributed_batches(encoder, corpus, batch_size, distributed)
+            if distributed is not None else encoder.iter_encode_corpus(corpus, batch_size=batch_size)
+        )
         try:
             for batch_number, (ids, embeddings) in enumerate(batches, 1):
                 _validate_batch(ids, embeddings, dimension, "encoder batch")
-                if len(ids) > batch_size:
+                if len(ids) > batch_size * world_size:
                     raise EmbeddingError("encoder batch exceeds requested batch_size")
                 if limit is not None and manifest["total_passages"] + buffered + len(ids) > limit:
                     raise EmbeddingError("encoder produced more passages than the selected corpus limit")

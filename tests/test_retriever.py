@@ -145,6 +145,18 @@ class RetrieverTests(unittest.TestCase):
             self.retriever.retrieve(["alpha", "beta"]),
             DenseRetriever(self.encoder, loaded, self.passages).retrieve(["alpha", "beta"]),
         )
+        self.build()
+        pq_path = self.root / "pq"
+        pq = build_index(self.root / "embeddings", pq_path, indexing_batch_size=2, n_subquantizers=1, n_bits=1)
+        with patch.object(retrieval_loading, "_load_encoder", return_value=self.encoder) as loader:
+            retrieved = DenseRetriever.from_index(pq_path, self.corpus)
+        loader.assert_called_once_with(self.encoder.metadata, device="cpu")
+        self.assertEqual(retrieved.index.metadata["index_type"], "IndexPQ")
+        self.assertEqual(retrieved.index.n_subquantizers, 1)
+        self.assertEqual(
+            retrieved.retrieve(["alpha", "beta"]),
+            DenseRetriever(self.encoder, pq, self.passages).retrieve(["alpha", "beta"]),
+        )
 
     def test_cli_preserves_input_and_writes_native_scores(self):
         self.build()
@@ -247,9 +259,10 @@ assert not {'torch', 'transformers'} & sys.modules.keys()
         checkpoint = self.root / "model"
         fixture.model.save_pretrained(checkpoint)
         fixture.tokenizer.save_pretrained(checkpoint)
-        model, tokenizer, _ = load_retriever(checkpoint, device="cpu", local_files_only=True)
+        model, tokenizer, _ = load_retriever(checkpoint, device="cpu")
+        model.eval()
         self.encoder = DenseEncoderModel(
-            model, tokenizer=tokenizer, max_length=16, add_special_tokens=False,
+            model, doc_encoder=model, tokenizer=tokenizer, max_length=16, add_special_tokens=False,
             lower_case=True, normalize_text=True, norm_doc=True, norm_query=True,
         )
         self.build()
@@ -257,7 +270,7 @@ assert not {'torch', 'transformers'} & sys.modules.keys()
         command = [
             sys.executable, str(script), "--passages", str(self.corpus),
             "--index_dir", str(self.index_dir), "--questions", str(self.questions),
-            "--output", str(self.output), "--top_k", "2", "--batch_size", "2", "--local_files_only",
+            "--output", str(self.output), "--top_k", "2", "--batch_size", "2",
         ]
         result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -283,7 +296,7 @@ assert not {'torch', 'transformers'} & sys.modules.keys()
             invalid = deepcopy(metadata)
             invalid.update(change)
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "encoder metadata"):
-                retrieval_loading._load_encoder(invalid, device="cpu", dtype="float32", cache_dir=None, local_files_only=True)
+                retrieval_loading._load_encoder(invalid, device="cpu",  )
 
 
 if __name__ == "__main__":

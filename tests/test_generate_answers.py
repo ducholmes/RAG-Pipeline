@@ -88,8 +88,8 @@ class GenerateAnswersTests(unittest.TestCase):
         self.assertEqual(manifest["output"]["sha256"], sha256(self.output.read_bytes()).hexdigest())
         self.assertEqual(manifest["output"]["examples"], 2)
         self.assertEqual(manifest["config"]["top_k"], 2)
-        self.assertEqual(manifest["reader"]["device"], "cpu")
-        self.assertEqual(manifest["reader"]["dtype"], "float32")
+        self.assertIsNone(manifest["reader"]["device"])
+        self.assertNotIn("dtype", manifest["reader"])
         self.assertEqual(manifest["reader"]["max_new_tokens"], 100)
         self.assertEqual(manifest["reader"]["prompt_template"], reader_package.QA_PROMPT_TEMPLATE)
         self.assertEqual(manifest["measurement"]["warmup_runs"], 0)
@@ -98,7 +98,7 @@ class GenerateAnswersTests(unittest.TestCase):
         template = self.root / "prompt.txt"
         template.write_text("custom\n{context}\n{question}", encoding="utf-8")
         code, _, stderr = self.cli(
-            "--prompt_template_file", str(template), "--device", "cuda:0", "--dtype", "float16",
+            "--prompt_template_file", str(template), "--device", "cuda:0",
             "--revision", "branch", "--local_files_only", "--cache_dir", str(self.root / "cache"),
             "--max_new_tokens", "7",
         )
@@ -180,13 +180,13 @@ class GenerateAnswersTests(unittest.TestCase):
         result = subprocess.run([
             sys.executable, str(script), "--input", str(self.source), "--output", str(self.output),
             "--model_name_or_path", str(checkpoint), "--top_k", "2", "--max_new_tokens", "3",
-            "--prompt_template_file", str(template), "--local_files_only",
+            "--prompt_template_file", str(template), "--local_files_only", "--device", "cpu",
         ], cwd=self.root, capture_output=True, text=True, timeout=90, env=environment)
         self.assertEqual(result.returncode, 0, result.stderr)
         actual = [json.loads(line) for line in self.output.read_text(encoding="utf-8").splitlines()]
         metadata = json.loads(self.manifest.read_text(encoding="utf-8"))["reader"]
         self.assertEqual(metadata["prompt_template"], template.read_text(encoding="utf-8"))
-        self.assertEqual(metadata["generation"]["eos_token_id"], [2, 3])
+        self.assertEqual(metadata["generation"]["eos_token_id"], 2)
         self.assertEqual(len(actual), 2)
         self.assertEqual(actual[0]["answers"], ["GOLD_SECRET"])
         for record in actual:

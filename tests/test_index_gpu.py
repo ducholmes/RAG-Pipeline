@@ -81,11 +81,50 @@ def fake_gpu_backend():
                 queries = queries.astype(np.float16).astype(np.float32)
             return self.cpu.search(queries, k)
 
+    class GpuPQ(GpuFlat):
+        def __init__(self, resources, device, cpu_index, use_half):
+            self._resources = weakref.ref(resources)
+            self._device = device
+            self._half = use_half  # Lookup precision only, never round input vectors.
+            self.cpu = faiss.clone_index(cpu_index)
+
+        @property
+        def is_trained(self):
+            return self.cpu.is_trained
+
+        @property
+        def nprobe(self):
+            return self.cpu.nprobe
+
+        @nprobe.setter
+        def nprobe(self, value):
+            self.cpu.nprobe = value
+
+        def getNumLists(self):
+            return self.cpu.nlist
+
+        def getNumSubQuantizers(self):
+            return self.cpu.pq.M
+
+        def getBitsPerCode(self):
+            return self.cpu.pq.nbits
+
+        def add_with_ids(self, vectors, ids):
+            assert self._resources() is not None, "GPU resources were released"
+            self.cpu.add_with_ids(vectors, ids)
+
+        def search(self, queries, k):
+            assert self._resources() is not None, "GPU resources were released"
+            return self.cpu.search(queries, k)
+
     def to_gpu(resources, device, cpu_index, options):
         state["clones"].append((device, options.useFloat16, options.use_cuvs))
-        return GpuFlat(resources, device, cpu_index, options.useFloat16)
+        cls = GpuPQ if isinstance(cpu_index, faiss.IndexIVFPQ) else GpuFlat
+        return cls(resources, device, cpu_index, options.useFloat16)
 
     def to_cpu(index):
+        if isinstance(index, GpuPQ):
+            return faiss.clone_index(index.cpu)
         # Match upstream GPU cloner behavior: a base IndexFlat, with IP metric.
         snapshot = faiss.IndexFlat(index.d, faiss.METRIC_INNER_PRODUCT)
         if index.ntotal:
@@ -94,7 +133,7 @@ def fake_gpu_backend():
 
     with patch.multiple(
         faiss, create=True, StandardGpuResources=Resources, GpuClonerOptions=Options,
-        GpuIndexFlat=GpuFlat, index_cpu_to_gpu=to_gpu, index_gpu_to_cpu=to_cpu,
+        GpuIndexFlat=GpuFlat, GpuIndexIVFPQ=GpuPQ, index_cpu_to_gpu=to_gpu, index_gpu_to_cpu=to_cpu,
         get_num_gpus=lambda: 2,
     ):
         yield state
@@ -148,6 +187,72 @@ class GpuControlFlowTests(unittest.TestCase):
             self.assertTrue(indexer.float16_quantized)
             with self.assertRaises(AttributeError):
                 indexer.device = "cpu"
+
+    def test_pq_gpu_cpu_training_add_search_and_canonical_round_trip(self):
+        # Small repeated fixture meets the 256-centroid minimum; no corpus/model IO.
+        training = np.tile(self.vectors, (86, 1))[:256]
+        ids = [str(i) for i in range(len(training))]
+        output = self.root / "pq"
+        with fake_gpu_backend() as state:
+            gpu = Indexer(3, 1, device="cuda:1", use_float16=True)
+            self.assertIsInstance(gpu.index, faiss.IndexPQ)
+            gpu.serialize(self.root / "empty-pq")
+            self.assertFalse(gpu.index.is_trained)
+            self.assertEqual(state["clones"], [])
+            gpu.index_data(ids, training)
+            gpu.index_data(self.ids, self.vectors)
+            self.assertIsInstance(gpu.index, faiss.GpuIndexIVFPQ)
+            self.assertEqual(state["clones"], [(1, True, False)])
+            self.assertEqual(gpu.index.getNumLists(), 1)
+            self.assertEqual(gpu.index.nprobe, 1)
+            self.assertFalse(gpu.float16_quantized)
+            self.assertEqual(gpu.index_id_to_db_id, ids + self.ids)
+            native = gpu.index
+            expected = gpu.search_knn(self.queries, 2)
+            gpu.serialize(output)
+            self.assertIs(gpu.index, native)
+            self.assertEqual(gpu.metadata["index_type"], "IndexPQ")
+            self.assertEqual(gpu.metadata["execution"]["backend"], "GpuIndexIVFPQ")
+            self.assertEqual(gpu.metadata["execution"]["float16_scope"], "pq_lookup_tables")
+            cpu = Indexer(3)
+            cpu.deserialize_from(output)
+            self.assertIsInstance(cpu.index, faiss.IndexPQ)
+            # Identical codes can have tied scores; compare scores, then round-trip codes.
+            for (_, scores), (_, reference) in zip(cpu.search_knn(self.queries, 2), expected):
+                np.testing.assert_allclose(scores, reference, atol=1e-6)
+            loaded = Indexer(3, device="cuda:0")
+            loaded.deserialize_from(output)
+            self.assertEqual((loaded.n_subquantizers, loaded.n_bits), (1, 8))
+            loaded.serialize(self.root / "reloaded")
+            round_trip = faiss.read_index(str(self.root / "reloaded" / "index.faiss"))
+            np.testing.assert_array_equal(faiss.vector_to_array(round_trip.codes), faiss.vector_to_array(cpu.index.codes))
+            np.testing.assert_array_equal(faiss.vector_to_array(round_trip.pq.centroids), faiss.vector_to_array(cpu.index.pq.centroids))
+            self.assertEqual(loaded.index_id_to_db_id, ids + self.ids)
+
+    def test_pq_gpu_rejects_unsupported_bits_and_preserves_state_on_clone_failure(self):
+        with fake_gpu_backend():
+            with self.assertRaisesRegex(ValueError, "n_bits=8"):
+                Indexer(3, 1, 1, device="cuda")
+            with patch.object(faiss, "GpuIndexIVFPQ", None):
+                with self.assertRaisesRegex(RuntimeError, "GPU-enabled FAISS"):
+                    Indexer(3, 1, device="cuda")
+            cpu = Indexer(3, 1, 1)
+            cpu.index_data(self.ids, self.vectors)
+            cpu.serialize(self.root / "bits1")
+            gpu = Indexer(3, device="cuda")
+            previous = gpu.index
+            with self.assertRaisesRegex(ValueError, "n_bits=8"):
+                gpu.deserialize_from(self.root / "bits1")
+            self.assertIs(gpu.index, previous)
+            self.assertEqual(gpu.n_subquantizers, 0)
+            pending = Indexer(3, 1, device="cuda")
+            training = np.tile(self.vectors, (86, 1))[:256]
+            with patch.object(faiss, "index_cpu_to_gpu", side_effect=RuntimeError("unsupported PQ configuration")):
+                with self.assertRaisesRegex(RuntimeError, "unsupported PQ configuration"):
+                    pending.index_data([str(i) for i in range(256)], training)
+            self.assertFalse(pending.index.is_trained)
+            self.assertEqual(pending.index_id_to_db_id, [])
+            self.assertEqual(pending.search_knn(self.queries, 1)[0][0], [])
 
     def test_gpu_float32_add_search_and_cpu_snapshot(self):
         reference = Indexer(3)

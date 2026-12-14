@@ -192,8 +192,9 @@ class PipelineTests(unittest.TestCase):
         fixture.model.save_pretrained(encoder_path)
         fixture.tokenizer.save_pretrained(encoder_path)
         save_tiny_reader(reader_path)
-        model, tokenizer, _ = load_retriever(encoder_path, device="cpu", local_files_only=True)
-        encoder = DenseEncoderModel(model, tokenizer=tokenizer, max_length=16)
+        model, tokenizer, _ = load_retriever(encoder_path, device="cpu")
+        model.eval()
+        encoder = DenseEncoderModel(model, doc_encoder=model, tokenizer=tokenizer, max_length=16)
         corpus = self.root / "corpus.jsonl"
         corpus.write_text("".join(json.dumps(vars(doc)) + "\n" for doc in self.documents), encoding="utf-8")
         embed_passages(encoder, corpus, self.root / "embeddings", batch_size=2, passages_per_file=2)
@@ -202,12 +203,12 @@ class PipelineTests(unittest.TestCase):
         import_qa(self.source, imported, dataset="nq", split="dev")
         root = Path(__file__).resolve().parents[1]
         environment = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
-        common = ["--reader_model", str(reader_path), "--top_k", "2", "--max_new_tokens", "3", "--local_files_only", "--warmup_runs", "1", "--latency_repeats", "2"]
+        common = ["--reader_model", str(reader_path), "--reader_device", "cpu", "--top_k", "2", "--max_new_tokens", "3", "--local_files_only", "--warmup_runs", "1", "--latency_repeats", "2"]
         live = subprocess.run([sys.executable, str(root / "run_rag.py"), "--mode", "live", "--input", str(imported), "--output_dir", str(self.root / "real-live"), "--index_dir", str(self.root / "index"), "--passages", str(corpus), *common], cwd=self.root, capture_output=True, text=True, timeout=90, env=environment)
         self.assertEqual(live.returncode, 0, live.stderr)
         self.assertEqual(json.loads(live.stdout)["latency_seconds"]["retrieval_time"]["count"], 4)
         retrieved = self.root / "retrieved.jsonl"
-        retrieval = subprocess.run([sys.executable, str(root / "retrieve.py"), "--questions", str(imported), "--output", str(retrieved), "--index_dir", str(self.root / "index"), "--passages", str(corpus), "--top_k", "2", "--local_files_only"], cwd=self.root, capture_output=True, text=True, timeout=90, env=environment)
+        retrieval = subprocess.run([sys.executable, str(root / "retrieve.py"), "--questions", str(imported), "--output", str(retrieved), "--index_dir", str(self.root / "index"), "--passages", str(corpus), "--top_k", "2"], cwd=self.root, capture_output=True, text=True, timeout=90, env=environment)
         self.assertEqual(retrieval.returncode, 0, retrieval.stderr)
         cached = subprocess.run([sys.executable, str(root / "run_rag.py"), "--mode", "cached", "--input", str(retrieved), "--output_dir", str(self.root / "real-cached"), *common], cwd=self.root, capture_output=True, text=True, timeout=90, env=environment)
         self.assertEqual(cached.returncode, 0, cached.stderr)

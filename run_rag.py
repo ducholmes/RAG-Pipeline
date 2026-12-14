@@ -27,8 +27,7 @@ def main(argv=None):
     parser.add_argument("--input", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--reader_model", required=True)
-    parser.add_argument("--reader_device", default="cpu")
-    parser.add_argument("--reader_dtype", choices=("float32", "float16"), default="float32")
+    parser.add_argument("--reader_device")
     parser.add_argument("--reader_revision")
     parser.add_argument("--prompt_template_file")
     parser.add_argument("--max_new_tokens", type=_positive_int, default=100)
@@ -40,7 +39,6 @@ def main(argv=None):
     parser.add_argument("--index_dir")
     parser.add_argument("--passages")
     parser.add_argument("--encoder_device", default="cpu")
-    parser.add_argument("--encoder_dtype", choices=("float32", "float16"), default="float32")
     parser.add_argument("--index_device", default="cpu")
     parser.add_argument("--use_float16", action="store_true", help="FAISS CUDA half storage")
     parser.add_argument("--cache_dir")
@@ -60,7 +58,7 @@ def main(argv=None):
         if args.mode == "live" and (not args.index_dir or not args.passages):
             raise ValueError("live mode requires --index_dir and --passages")
         reader = TransformersReader(
-            args.reader_model, device=args.reader_device, dtype=args.reader_dtype,
+            args.reader_model, device=args.reader_device,
             revision=args.reader_revision, max_new_tokens=args.max_new_tokens,
             prompt_template=Path(args.prompt_template_file).read_text(encoding="utf-8-sig") if args.prompt_template_file else QA_PROMPT_TEMPLATE,
             cache_dir=args.cache_dir, local_files_only=args.local_files_only,
@@ -69,9 +67,8 @@ def main(argv=None):
         if args.mode == "live":
             from rag_pipeline.retrieval import DenseRetriever
             retriever = DenseRetriever.from_index(
-                args.index_dir, args.passages, encoder_device=args.encoder_device, encoder_dtype=args.encoder_dtype,
+                args.index_dir, args.passages, encoder_device=args.encoder_device,
                 index_device=args.index_device, use_float16=args.use_float16,
-                cache_dir=args.cache_dir, local_files_only=args.local_files_only,
             )
         result = run_experiment(RAGPipeline(reader, retriever), args.input, args.output_dir,
                                 mode=args.mode, top_k=args.top_k, warmup_runs=args.warmup_runs,

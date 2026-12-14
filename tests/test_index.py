@@ -107,6 +107,102 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(ids, [self.ids[i] for i in order])
             np.testing.assert_allclose(scores, expected[row, order], rtol=1e-5, atol=1e-6)
 
+    def test_pq_cpu_training_batches_and_round_trip(self):
+        pq = Indexer(3, 1, 1)
+        self.assertFalse(pq.index.is_trained)
+        with patch.object(pq.index, "train", wraps=pq.index.train) as train:
+            pq.index_data([], np.empty((0, 3)))
+            pq.index_data(self.ids[:3], self.vectors[:3].astype(np.float64))
+            pq.index_data(self.ids[3:], self.vectors[3:])
+            self.assertEqual(train.call_count, 1)
+        self.assertEqual(pq.index_id_to_db_id, self.ids)
+        expected_scores, positions = pq.index.search(self.queries, 5)
+        for row, (ids, scores) in enumerate(pq.search_knn(self.queries, 100, 1)):
+            self.assertEqual(ids, [self.ids[i] for i in positions[row]])
+            np.testing.assert_allclose(scores, expected_scores[row])
+        pq.serialize(self.output, {"experiment": "pq"})
+        loaded = Indexer(3)
+        loaded.deserialize_from(self.output)
+        self.assertIsInstance(loaded.index, faiss.IndexPQ)
+        self.assertEqual((loaded.n_subquantizers, loaded.n_bits), (1, 1))
+        self.assertEqual(loaded.metadata["index_type"], "IndexPQ")
+        self.assertEqual(loaded.metadata["source"], {"experiment": "pq"})
+        self.assertEqual(loaded.metadata["execution"]["backend"], "IndexPQ")
+        np.testing.assert_array_equal(faiss.vector_to_array(loaded.index.codes), faiss.vector_to_array(pq.index.codes))
+        np.testing.assert_array_equal(faiss.vector_to_array(loaded.index.pq.centroids), faiss.vector_to_array(pq.index.pq.centroids))
+        np.testing.assert_array_equal(loaded.index.search(self.queries, 5)[1], positions)
+        # An artifact, rather than the constructor's previous algorithm, selects the type.
+        self.add()
+        self.indexer.serialize(self.root / "flat")
+        loaded.deserialize_from(self.root / "flat")
+        self.assertEqual(loaded.n_subquantizers, 0)
+        self.assert_matches_numpy(loaded)
+
+    def test_pq_ivf_adapter_preserves_codes_scores_and_internal_ids(self):
+        pq = Indexer(3, 1, 1)
+        pq.index_data(self.ids, self.vectors)
+        native = pq.index
+        ivf = index_module._pq_to_ivf(native)
+        self.assertEqual((ivf.nlist, ivf.nprobe), (1, 1))
+        self.assertTrue(ivf.by_residual)
+        np.testing.assert_array_equal(ivf.quantizer.reconstruct(0), np.zeros(3))
+        np.testing.assert_allclose(ivf.search(self.queries, 5)[0], native.search(self.queries, 5)[0], atol=1e-6)
+        ids = faiss.rev_swig_ptr(ivf.invlists.get_ids(0), len(self.ids))
+        codes = faiss.rev_swig_ptr(ivf.invlists.get_codes(0), len(self.ids) * ivf.code_size).reshape(len(self.ids), ivf.code_size)
+        ids[:] = ids[::-1].copy()
+        codes[:] = codes[::-1].copy()
+        restored = index_module._ivf_to_pq(ivf)
+        np.testing.assert_array_equal(faiss.vector_to_array(restored.codes), faiss.vector_to_array(native.codes))
+        np.testing.assert_array_equal(faiss.vector_to_array(restored.pq.centroids), faiss.vector_to_array(native.pq.centroids))
+        np.testing.assert_array_equal(restored.search(self.queries, 5)[1], native.search(self.queries, 5)[1])
+        ids[0] = ids[1]
+        with self.assertRaisesRegex(ValueError, "duplicate or missing"):
+            index_module._ivf_to_pq(ivf)
+        ids[0] = len(self.ids)
+        with self.assertRaisesRegex(ValueError, "invalid internal IDs"):
+            index_module._ivf_to_pq(ivf)
+
+    def test_pq_invalid_config_insufficient_training_and_corrupt_manifest(self):
+        for m, bits in ((-1, 8), (True, 8), (1.5, 8), (2, 8), (1, 0), (1, True), (1, 25)):
+            with self.subTest(m=m, bits=bits), self.assertRaises(ValueError):
+                Indexer(3, m, bits)
+        pq = Indexer(3, 1)
+        with self.assertRaises(RuntimeError):
+            pq.index_data(self.ids, self.vectors)
+        self.assertEqual(pq.index_id_to_db_id, [])
+        self.assertEqual(pq.index.ntotal, 0)
+        pq.serialize(self.output)
+        loaded = Indexer(3)
+        loaded.deserialize_from(self.output)
+        self.assertFalse(loaded.index.is_trained)
+        self.assertEqual(loaded.search_knn(self.queries, 1)[0][0], [])
+        original = self.manifest()
+        previous = loaded.index
+        for fields in ({"n_bits": 1}, {"n_subquantizers": 0}, {"n_subquantizers": 2}, {"float16_quantized": True}):
+            (self.output / "manifest.json").write_text(json.dumps({**original, **fields}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                loaded.deserialize_from(self.output)
+            self.assertIs(loaded.index, previous)
+
+    def test_pq_build_cli_provenance_and_unsupported_layouts(self):
+        from build_index import main
+        from contextlib import redirect_stdout
+        import io
+
+        directory = self.make_embeddings()
+        with redirect_stdout(io.StringIO()), patch("build_index.logging.basicConfig"):
+            result = main(["--embeddings_dir", str(directory), "--output_dir", str(self.output),
+                           "--n_subquantizers", "1", "--n_bits", "1", "--indexing_batch_size", "2"])
+        self.assertEqual(result, 0)
+        loaded = Indexer(3)
+        loaded.deserialize_from(self.output)
+        self.assertEqual(loaded.index_id_to_db_id, self.ids)
+        self.assertEqual(loaded.metadata["source"]["embedding_manifest"]["total_passages"], 5)
+        for kwargs in ({"layout": "sharded"}, {"resume": True}):
+            with self.assertRaises(ValueError):
+                build_index(directory, self.root / "invalid", n_subquantizers=1, **kwargs)
+        self.assertFalse((self.root / "invalid").exists())
+
     def test_noncontiguous_numeric_inputs(self):
         storage = np.zeros((len(self.vectors), 6), dtype=np.float64)
         storage[:, ::2] = self.vectors

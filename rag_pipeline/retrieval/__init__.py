@@ -6,6 +6,8 @@ Models are loaded only by an explicit load_retriever call.
 
 __all__ = ["Contriever", "DenseEncoderModel", "DenseRetriever", "load_retriever", "EmbeddingError", "embed_passages", "iter_embeddings", "Indexer", "build_index", "ShardedIndex", "retrieve_to_file"]
 
+DEFAULT_BATCH_SIZE = 128
+
 
 def __getattr__(name):
     if name not in __all__:

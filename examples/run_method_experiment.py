@@ -12,8 +12,7 @@ def main():
     parser.add_argument("--input", required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--reader_model", required=True)
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--dtype", choices=("float32", "float16"), default="float32")
+    parser.add_argument("--device")
     parser.add_argument("--top_k", type=int, default=20)
     args = parser.parse_args()
 
@@ -23,7 +22,7 @@ def main():
     def compress(question, documents):
         return format_context(documents[:1])
 
-    reader = TransformersReader(args.reader_model, device=args.device, dtype=args.dtype)
+    reader = TransformersReader(args.reader_model, device=args.device)
     pipeline = RAGPipeline(reader, compressor=compress, method_name="first_passage_demo", method_config={"keep_passages": 1})
     run_experiment(pipeline, args.input, args.output_dir, mode="cached", top_k=args.top_k)
 
