@@ -1,0 +1,381 @@
+"""Live Gemma-2B EXIT scorer and cached-score ablation adapter for RAGPipeline."""
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+import warnings
+
+from rag_pipeline.types import Document
+
+from .core import (
+    EXITVariantConfig,
+    SentenceCandidate,
+    assemble_context,
+    build_compression_prompt,
+    prepare_candidates,
+)
+
+
+def make_spacy_splitter(mode: str = "sentencizer") -> Callable[[str], Iterable[str]]:
+    """Create either the repo's rule-based sentencizer or HF's en_core_web_sm senter."""
+    if mode not in {"sentencizer", "senter"}:
+        raise ValueError("splitter mode must be 'sentencizer' or 'senter'")
+    if mode == "sentencizer":
+        from spacy.lang.en import English
+
+        nlp = English()
+        nlp.add_pipe("sentencizer")
+    else:
+        import spacy
+
+        nlp = spacy.load(
+            "en_core_web_sm",
+            disable=["tok2vec", "tagger", "parser", "attribute_ruler", "lemmatizer", "ner"],
+        )
+        nlp.enable_pipe("senter")
+
+    def split(text: str) -> Iterable[str]:
+        return [sent.text for sent in nlp(text).sents]
+
+    return split
+
+
+class EXITGemmaScorer:
+    """Batch Yes/No relevance scorer using Gemma-2B-it + EXIT LoRA adapter."""
+
+    def __init__(
+        self,
+        base_model: str = "google/gemma-2b-it",
+        adapter: str | None = "doubleyyh/exit-gemma-2b",
+        *,
+        base_revision: str | None = None,
+        adapter_revision: str | None = None,
+        device: str = "cuda:0",
+        load_in_4bit: bool = True,
+        batch_size: int = 16,
+        cache_dir: str | None = None,
+        local_files_only: bool = False,
+        max_input_tokens: int | None = None,
+        label_mass_warning_threshold: float = 0.5,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        import torch
+        from peft import PeftModel
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+        self._torch = torch
+        self.base_model_name = base_model
+        self.adapter_name = adapter
+        self.requested_base_revision = base_revision
+        self.requested_adapter_revision = adapter_revision
+        self.load_in_4bit = bool(load_in_4bit)
+        self.batch_size = int(batch_size)
+        self.label_mass_warning_threshold = float(label_mass_warning_threshold)
+        self._warned_label_mass = False
+
+        cpu_runtime = str(device).startswith("cpu") or not torch.cuda.is_available()
+        if self.load_in_4bit and cpu_runtime:
+            raise RuntimeError("4-bit EXIT scoring requires CUDA; pass load_in_4bit=False for CPU")
+
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            base_model,
+            use_fast=True,
+            revision=base_revision,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+        )
+        if self.tokenizer.pad_token_id is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer.padding_side = "left"
+
+        dtype = torch.float32 if cpu_runtime else torch.float16
+        model_kwargs = {
+            "revision": base_revision,
+            "cache_dir": cache_dir,
+            "local_files_only": local_files_only,
+            "torch_dtype": dtype,
+            "device_map": {"": device},
+        }
+        if self.load_in_4bit:
+            model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+            )
+
+        self.base_model = AutoModelForCausalLM.from_pretrained(base_model, **model_kwargs)
+        if adapter:
+            self.model = PeftModel.from_pretrained(
+                self.base_model,
+                adapter,
+                revision=adapter_revision,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+            )
+        else:
+            self.model = self.base_model
+        self.model.eval()
+
+        self.device = next(self.model.parameters()).device
+        self.yes_token_id = self._single_token_id("Yes")
+        self.no_token_id = self._single_token_id("No")
+        model_limit = self._resolve_model_limit()
+        if max_input_tokens is not None and model_limit is not None:
+            self.max_input_tokens = min(max_input_tokens, model_limit)
+        else:
+            self.max_input_tokens = max_input_tokens or model_limit
+
+    def _single_token_id(self, label: str) -> int:
+        ids = self.tokenizer.encode(label, add_special_tokens=False)
+        if len(ids) != 1:
+            raise ValueError(f"EXIT expects {label!r} to be a single token, got {ids}")
+        return ids[0]
+
+    def _resolve_model_limit(self) -> int | None:
+        limits = []
+        model_limit = getattr(self.model.config, "max_position_embeddings", None)
+        if isinstance(model_limit, int) and model_limit > 0:
+            limits.append(model_limit)
+        tok_limit = getattr(self.tokenizer, "model_max_length", None)
+        if isinstance(tok_limit, int) and 0 < tok_limit < 10**9:
+            limits.append(tok_limit)
+        return min(limits) if limits else None
+
+    @property
+    def metadata(self) -> dict:
+        adapter_rev = None
+        for cfg in getattr(self.model, "peft_config", {}).values():
+            commit = getattr(cfg, "_commit_hash", None)
+            if commit:
+                adapter_rev = str(commit)
+                break
+        return {
+            "base_model": self.base_model_name,
+            "base_revision": getattr(getattr(self.base_model, "config", None), "_commit_hash", None)
+            or self.requested_base_revision,
+            "adapter": self.adapter_name,
+            "adapter_revision": adapter_rev or self.requested_adapter_revision,
+            "load_in_4bit": self.load_in_4bit,
+            "compute_dtype": "float16" if self.device.type == "cuda" else "float32",
+            "batch_size": self.batch_size,
+            "device": str(self.device),
+        }
+
+    def score_candidates(self, question: str, candidates: Sequence[SentenceCandidate]) -> list[float]:
+        if not candidates:
+            return []
+        torch = self._torch
+        scores: list[float] = []
+        autocast = (
+            (lambda: torch.autocast(device_type="cuda", dtype=torch.float16))
+            if self.device.type == "cuda"
+            else nullcontext
+        )
+        for start in range(0, len(candidates), self.batch_size):
+            batch = candidates[start : start + self.batch_size]
+            prompts = [
+                build_compression_prompt(question, candidate.context, candidate.sentence)
+                for candidate in batch
+            ]
+            inputs = self.tokenizer(
+                prompts,
+                return_tensors="pt",
+                padding=True,
+                truncation=False,
+                return_attention_mask=True,
+            )
+            lengths = inputs["attention_mask"].sum(dim=1)
+            if self.max_input_tokens is not None and torch.any(lengths > self.max_input_tokens):
+                raise ValueError(
+                    f"EXIT prompt length {int(lengths.max().item())} exceeds model limit {self.max_input_tokens}"
+                )
+            inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
+            with torch.inference_mode(), autocast():
+                logits = self.model(**inputs).logits[:, -1, :]
+                label_logits = logits[:, [self.yes_token_id, self.no_token_id]].float()
+                probs = torch.softmax(label_logits, dim=1)
+                if not self._warned_label_mass:
+                    mass = torch.exp(
+                        torch.logsumexp(label_logits, dim=1) - torch.logsumexp(logits.float(), dim=1)
+                    )
+                    if torch.any(mass < self.label_mass_warning_threshold):
+                        warnings.warn(
+                            f"Low Yes/No probability mass ({mass.min().item():.4f})",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        self._warned_label_mass = True
+            scores.extend(probs[:, 0].detach().cpu().tolist())
+        return scores
+
+
+class EXITMethod:
+    """RAGPipeline-compatible callable: (question, list[Document]) -> str."""
+
+    def __init__(
+        self,
+        scorer,
+        config: EXITVariantConfig,
+        *,
+        sentence_splitter: Callable[[str], Iterable[str]] | None = None,
+        splitter_name: str = "sentencizer",
+        save_scores_path: str | Path | None = None,
+    ) -> None:
+        self.scorer = scorer
+        self.config = config
+        self.splitter_name = splitter_name
+        self.sentence_splitter = sentence_splitter or make_spacy_splitter(splitter_name)
+        self.save_scores_path = Path(save_scores_path) if save_scores_path is not None else None
+        self._saved_keys: set[tuple[str, tuple[str, ...]]] = set()
+        if self.save_scores_path is not None:
+            self.save_scores_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.save_scores_path.exists():
+                with self.save_scores_path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if line.strip():
+                            row = json.loads(line)
+                            key = _cache_key(row["query"], row.get("doc_ids"))
+                            self._saved_keys.add(key)
+
+    @property
+    def method_config(self) -> dict:
+        return {
+            "mode": "live_scorer",
+            "splitter": self.splitter_name,
+            "variant": self.config.to_dict(),
+            "scorer": getattr(self.scorer, "metadata", None),
+        }
+
+    def __call__(self, question: str, documents: list[Document]) -> str:
+        query = question.strip()
+        candidates = prepare_candidates(documents, self.sentence_splitter)
+        scores = self.scorer.score_candidates(query, candidates)
+        if self.save_scores_path is not None:
+            doc_ids = tuple(doc.id for doc in documents)
+            key = _cache_key(query, doc_ids)
+            if key not in self._saved_keys:
+                self._saved_keys.add(key)
+                payload = {
+                    "query": query,
+                    "doc_ids": list(doc_ids),
+                    "sentences": [c.sentence for c in candidates],
+                    "relevance_scores": [float(s) for s in scores],
+                    "document_indices": [c.document_index for c in candidates],
+                    "sentence_indices": [c.sentence_index for c in candidates],
+                }
+                with self.save_scores_path.open("a", encoding="utf-8", newline="\n") as stream:
+                    stream.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
+                    stream.flush()
+        context, _, _ = assemble_context(candidates, scores, self.config)
+        return context
+
+
+def _cache_key(query: str, doc_ids: Sequence[str] | None) -> tuple[str, tuple[str, ...]]:
+    return (query.strip(), tuple(str(d) for d in (doc_ids or ())))
+
+
+class CachedScoreEXITMethod:
+    """Replay pre-computed EXIT sentence scores inside RAGPipeline for fast ablations.
+
+    Accepts JSONL written either by ``EXITMethod(save_scores_path=...)`` or by the
+    earlier Kaggle ``compressed_repo.jsonl`` / ``compressed_hf.jsonl`` format
+    (``query``, ``sentences``, ``relevance_scores``, ``sentence_keys``).
+    """
+
+    def __init__(
+        self,
+        cache_paths: str | Path | Sequence[str | Path],
+        config: EXITVariantConfig,
+        *,
+        source_label: str = "cached_scores",
+    ) -> None:
+        if isinstance(cache_paths, (str, Path)):
+            paths = [Path(cache_paths)]
+        else:
+            paths = [Path(p) for p in cache_paths]
+        if not paths:
+            raise ValueError("at least one score cache file is required")
+        self.cache_paths = paths
+        self.config = config
+        self.source_label = source_label
+        self._by_exact: dict[tuple[str, tuple[str, ...]], tuple[list[str], list[float], list[int]]] = {}
+        self._by_query: dict[str, tuple[list[str], list[float], list[int]]] = {}
+        self._ambiguous_queries: set[str] = set()
+        self._load()
+
+    def _load(self) -> None:
+        for path in self.cache_paths:
+            with path.open(encoding="utf-8-sig") as stream:
+                for line_number, line in enumerate(stream, 1):
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    query = str(row.get("query", row.get("question", ""))).strip()
+                    sentences = [str(s) for s in row["sentences"]]
+                    scores = [float(s) for s in row["relevance_scores"]]
+                    if "document_indices" in row:
+                        doc_indices = [int(i) for i in row["document_indices"]]
+                    elif "sentence_keys" in row:
+                        doc_indices = [int(k[0]) for k in row["sentence_keys"]]
+                    else:
+                        raise ValueError(
+                            f"{path}:line {line_number}: expected 'document_indices' or 'sentence_keys'"
+                        )
+                    if not (len(sentences) == len(scores) == len(doc_indices)):
+                        raise ValueError(f"{path}:line {line_number}: misaligned sentences/scores/document_indices")
+                    if any(doc_idx < 0 for doc_idx in doc_indices):
+                        raise ValueError(f"{path}:line {line_number}: document_indices must be nonnegative")
+                    entry = (sentences, scores, doc_indices)
+                    if "doc_ids" in row and row["doc_ids"]:
+                        self._by_exact[_cache_key(query, row["doc_ids"])] = entry
+                    if query in self._by_query and self._by_query[query] != entry:
+                        self._ambiguous_queries.add(query)
+                    else:
+                        self._by_query[query] = entry
+
+    @property
+    def method_config(self) -> dict:
+        return {
+            "mode": "cached_scores",
+            "source_label": self.source_label,
+            "cache_files": [path.name for path in self.cache_paths],
+            "variant": self.config.to_dict(),
+        }
+
+    def __call__(self, question: str, documents: list[Document]) -> str:
+        query = question.strip()
+        exact = self._by_exact.get(_cache_key(query, [doc.id for doc in documents]))
+        if exact is not None:
+            sentences, scores, doc_indices = exact
+        else:
+            if query in self._ambiguous_queries or query not in self._by_query:
+                raise ValueError(f"no unique cached EXIT scores found for question {query!r}")
+            sentences, scores, doc_indices = self._by_query[query]
+
+        sent_counter: dict[int, int] = {}
+        candidates: list[SentenceCandidate] = []
+        filtered_scores: list[float] = []
+        for sentence, score, doc_idx in zip(sentences, scores, doc_indices):
+            if doc_idx >= len(documents):
+                continue
+            sent_idx = sent_counter.get(doc_idx, 0)
+            sent_counter[doc_idx] = sent_idx + 1
+            title = (documents[doc_idx].title or "").strip()
+            candidates.append(
+                SentenceCandidate(
+                    document_index=doc_idx,
+                    sentence_index=sent_idx,
+                    title=title,
+                    context="",
+                    sentence=sentence,
+                )
+            )
+            filtered_scores.append(score)
+
+        context, _, _ = assemble_context(candidates, filtered_scores, self.config)
+        return context
