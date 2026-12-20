@@ -122,9 +122,9 @@ class EXITGemmaScorer:
             "cache_dir": cache_dir,
             "local_files_only": local_files_only,
             "torch_dtype": dtype,
-            "device_map": {"": device},
         }
         if self.load_in_4bit:
+            model_kwargs["device_map"] = {"": device}
             model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_compute_dtype=torch.float16,
@@ -143,6 +143,8 @@ class EXITGemmaScorer:
             )
         else:
             self.model = self.base_model
+        if not self.load_in_4bit:
+            self.model.to(device)
         self.model.eval()
 
         self.device = next(self.model.parameters()).device
@@ -191,10 +193,11 @@ class EXITGemmaScorer:
             "use_prefix_cache": self.use_prefix_cache,
         }
 
-    def _logits_to_yes_probs(self, last_logits) -> list[float]:
+    def _logits_to_probs_and_margins(self, last_logits) -> list[tuple[float, float]]:
         torch = self._torch
         label_logits = last_logits[:, [self.yes_token_id, self.no_token_id]].float()
-        probs = torch.softmax(label_logits, dim=1)
+        probs = torch.softmax(label_logits, dim=1)[:, 0]
+        margins = label_logits[:, 0] - label_logits[:, 1]
         if not self._warned_label_mass:
             mass = torch.exp(
                 torch.logsumexp(label_logits, dim=1) - torch.logsumexp(last_logits.float(), dim=1)
@@ -206,13 +209,18 @@ class EXITGemmaScorer:
                     stacklevel=2,
                 )
                 self._warned_label_mass = True
-        return probs[:, 0].detach().cpu().tolist()
+        return list(zip(probs.detach().cpu().tolist(), margins.detach().cpu().tolist()))
 
-    def _score_full_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+    def _logits_to_yes_probs(self, last_logits) -> list[float]:
+        return [prob for prob, _margin in self._logits_to_probs_and_margins(last_logits)]
+
+    def _score_full_triples_with_margins(
+        self, triples: Sequence[tuple[str, str, str]]
+    ) -> list[tuple[float, float]]:
         if not triples:
             return []
         torch = self._torch
-        scores: list[float] = []
+        results: list[tuple[float, float]] = []
         autocast = (
             (lambda: torch.autocast(device_type="cuda", dtype=torch.float16))
             if self.device.type == "cuda"
@@ -239,15 +247,18 @@ class EXITGemmaScorer:
             inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
             with torch.inference_mode(), autocast():
                 logits = self.model(**inputs).logits[:, -1, :]
-                scores.extend(self._logits_to_yes_probs(logits))
-        return scores
+                results.extend(self._logits_to_probs_and_margins(logits))
+        return results
 
-    def _score_prefix_group(
+    def _score_full_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+        return [prob for prob, _margin in self._score_full_triples_with_margins(triples)]
+
+    def _score_prefix_group_with_margins(
         self,
         query: str,
         context: str,
         sentences: Sequence[str],
-    ) -> list[float]:
+    ) -> list[tuple[float, float]]:
         torch = self._torch
         prefix_text = build_compression_prefix(query, context)
         suffix_texts = [build_compression_suffix(sent) for sent in sentences]
@@ -261,11 +272,11 @@ class EXITGemmaScorer:
 
         # Guarantee exact token-boundary equivalence with full-prompt tokenization.
         if not prefix_ids_list or any(not ids for ids in suffix_id_lists):
-            return self._score_full_triples([(query, context, sent) for sent in sentences])
+            return self._score_full_triples_with_margins([(query, context, sent) for sent in sentences])
         for s_text, s_ids in zip(suffix_texts, suffix_id_lists):
             full_ids = self.tokenizer(prefix_text + s_text, add_special_tokens=True)["input_ids"]
             if full_ids != prefix_ids_list + s_ids:
-                return self._score_full_triples([(query, context, sent) for sent in sentences])
+                return self._score_full_triples_with_margins([(query, context, sent) for sent in sentences])
 
         prefix_len = len(prefix_ids_list)
         max_total = prefix_len + max(len(ids) for ids in suffix_id_lists)
@@ -287,7 +298,7 @@ class EXITGemmaScorer:
             prefix_out = self.model(input_ids=prefix_ids, attention_mask=prefix_mask, use_cache=True)
             prefix_kv = prefix_out.past_key_values
 
-        scores: list[float] = []
+        results: list[tuple[float, float]] = []
         for start in range(0, len(suffix_id_lists), self.batch_size):
             chunk = suffix_id_lists[start : start + self.batch_size]
             bsz = len(chunk)
@@ -322,34 +333,51 @@ class EXITGemmaScorer:
                 )
                 row_idx = torch.arange(bsz, device=self.device)
                 last_logits = out.logits[row_idx, suffix_lengths - 1, :]
-                scores.extend(self._logits_to_yes_probs(last_logits))
-        return scores
+                results.extend(self._logits_to_probs_and_margins(last_logits))
+        return results
 
-    def score_prompt_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+    def _score_prefix_group(
+        self,
+        query: str,
+        context: str,
+        sentences: Sequence[str],
+    ) -> list[float]:
+        return [prob for prob, _margin in self._score_prefix_group_with_margins(query, context, sentences)]
+
+    def score_prompt_triples_with_margins(
+        self, triples: Sequence[tuple[str, str, str]]
+    ) -> list[tuple[float, float]]:
         if not triples:
             return []
         if not self.use_prefix_cache:
-            return self._score_full_triples(triples)
+            return self._score_full_triples_with_margins(triples)
 
         groups: dict[tuple[str, str], list[int]] = {}
         for idx, (q, ctx, _sent) in enumerate(triples):
             groups.setdefault((q, ctx), []).append(idx)
 
-        results = [0.0] * len(triples)
+        results: list[tuple[float, float]] = [(0.0, 0.0)] * len(triples)
         singleton_indices: list[int] = []
         for (q, ctx), indices in groups.items():
             if len(indices) >= 2:
-                group_scores = self._score_prefix_group(q, ctx, [triples[i][2] for i in indices])
-                for i, score in zip(indices, group_scores):
-                    results[i] = score
+                group_pairs = self._score_prefix_group_with_margins(
+                    q, ctx, [triples[i][2] for i in indices]
+                )
+                for i, pair in zip(indices, group_pairs):
+                    results[i] = pair
             else:
                 singleton_indices.extend(indices)
 
         if singleton_indices:
-            singleton_scores = self._score_full_triples([triples[i] for i in singleton_indices])
-            for i, score in zip(singleton_indices, singleton_scores):
-                results[i] = score
+            singleton_pairs = self._score_full_triples_with_margins(
+                [triples[i] for i in singleton_indices]
+            )
+            for i, pair in zip(singleton_indices, singleton_pairs):
+                results[i] = pair
         return results
+
+    def score_prompt_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+        return [prob for prob, _margin in self.score_prompt_triples_with_margins(triples)]
 
     def score_candidates(self, question: str, candidates: Sequence[SentenceCandidate]) -> list[float]:
         if not candidates:
