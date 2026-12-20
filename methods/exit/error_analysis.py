@@ -623,7 +623,11 @@ def analyze_exit_errors(
             doc_titles[idx] = str(doc.get("title") or "").strip()
             doc_texts[idx] = str(doc.get("text") or "")
 
-        all_titles_norm = {_normalize_title_key(t): idx for idx, t in doc_titles.items() if _normalize_title_key(t)}
+        title_to_doc_indices: dict[str, list[int]] = {}
+        for idx, t in doc_titles.items():
+            norm_t = _normalize_title_key(t)
+            if norm_t:
+                title_to_doc_indices.setdefault(norm_t, []).append(idx)
         selected_doc_indices = sorted(by_doc_sel)
         unselected_doc_indices = [idx for idx in by_doc_all if idx not in by_doc_sel]
         doc_max_score = {idx: max(r["score"] for r in rows) for idx, rows in by_doc_all.items()}
@@ -649,16 +653,25 @@ def analyze_exit_errors(
 
         sf_info: dict[str, Any] | None = None
         if sf_titles and ctxs:
+            retrieved_gold_groups: list[list[int]] = []
             gold_doc_indices: list[int] = []
             for title in sf_titles:
                 norm_t = _normalize_title_key(title)
-                if norm_t in all_titles_norm:
-                    idx = all_titles_norm[norm_t]
-                    if idx not in gold_doc_indices:
-                        gold_doc_indices.append(idx)
-            all_gold_retrieved = len(gold_doc_indices) == len(sf_titles)
-            kept_gold = [idx for idx in gold_doc_indices if idx in by_doc_sel] if has_scores else []
-            missed_gold = [idx for idx in gold_doc_indices if idx not in by_doc_sel] if has_scores else []
+                if norm_t in title_to_doc_indices:
+                    chunk_indices = title_to_doc_indices[norm_t]
+                    retrieved_gold_groups.append(chunk_indices)
+                    gold_doc_indices.extend(chunk_indices)
+            all_gold_retrieved = len(retrieved_gold_groups) == len(sf_titles)
+            kept_gold: list[int] = []
+            missed_gold: list[int] = []
+            if has_scores:
+                for chunk_indices in retrieved_gold_groups:
+                    selected_chunks = [idx for idx in chunk_indices if idx in by_doc_sel]
+                    if selected_chunks:
+                        kept_gold.extend(selected_chunks)
+                    else:
+                        best_chunk = max(chunk_indices, key=lambda idx: doc_max_score.get(idx, -1.0))
+                        missed_gold.append(best_chunk)
 
             bridge_fwd = False
             bridge_rev = False

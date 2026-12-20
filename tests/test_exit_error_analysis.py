@@ -398,6 +398,64 @@ class EXITErrorAnalysisTests(unittest.TestCase):
         self.assertEqual(sf_reg["exit_kept_partial_gold"], 1)
         self.assertEqual(sf_reg["bridge_forward_title_in_kept_sentences"], 1)
 
+    def test_multichunk_same_title_gold_counts_as_kept(self) -> None:
+        # Gold title "2014 S/S" appears in doc 0 (kept) AND doc 2 (dropped).
+        # Previously all_titles_norm overwrote doc 0 with doc 2 and falsely reported Hop-2 miss.
+        ctxs = [
+            {"id": "c0", "title": "2014 S/S", "text": "2014 S/S is the debut album of WINNER."},
+            {"id": "c1", "title": "Winner (band)", "text": "Winner was formed by YG Entertainment."},
+            {"id": "c2", "title": "2014 S/S", "text": "Later track listing details."},
+        ]
+        baseline = [
+            {
+                "id": "m1",
+                "question": "Who formed the group behind 2014 S/S?",
+                "answers": ["YG Entertainment"],
+                "prediction": "YG Entertainment",
+                "em": 1.0,
+                "f1": 1.0,
+                "original_tokens": 30,
+                "ctxs": ctxs,
+            }
+        ]
+        exit_preds = [
+            {
+                "id": "m1",
+                "question": "Who formed the group behind 2014 S/S?",
+                "answers": ["YG Entertainment"],
+                "prediction": "Unknown",
+                "em": 0.0,
+                "f1": 0.0,
+                "context": "2014 S/S is the debut album of WINNER.\n\nWinner was formed by YG Entertainment.",
+                "context_tokens": 14,
+                "original_tokens": 30,
+                "ctxs": ctxs,
+                "sentences": [
+                    "2014 S/S is the debut album of WINNER.",
+                    "Winner was formed by YG Entertainment.",
+                    "Later track listing details.",
+                ],
+                "relevance_scores": [0.98, 0.91, 0.05],
+                "sentence_keys": [[0, 0], [1, 0], [2, 0]],
+                "sentence_selections": [True, True, False],
+            }
+        ]
+        dataset = [
+            {
+                "_id": "m1",
+                "question": "Who formed the group behind 2014 S/S?",
+                "supporting_facts": [["2014 S/S", 0], ["Winner (band)", 0]],
+            }
+        ]
+        result = run_analysis(baseline, exit_preds, dataset_records=dataset)
+        sf_all = result["overall_supporting_facts"]
+        self.assertEqual(sf_all["retrieved_all_gold"], 1)
+        self.assertEqual(sf_all["exit_kept_all_gold"], 1)
+        self.assertEqual(sf_all["exit_kept_partial_gold"], 0)
+        sf_reg = result["root_causes"]["exit_regression"]["supporting_facts"]
+        self.assertEqual(sf_reg["exit_kept_all_gold"], 1)
+        self.assertEqual(sf_reg["exit_kept_partial_gold"], 0)
+
     def test_imports_and_cli_help_without_optional_dependencies(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         code = (

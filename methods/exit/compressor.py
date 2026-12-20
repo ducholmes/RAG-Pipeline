@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import copy
 import json
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -15,7 +16,9 @@ from .core import (
     EXITVariantConfig,
     SentenceCandidate,
     assemble_context,
+    build_compression_prefix,
     build_compression_prompt,
+    build_compression_suffix,
     prepare_candidates,
 )
 
@@ -44,6 +47,24 @@ def make_spacy_splitter(mode: str = "sentencizer") -> Callable[[str], Iterable[s
     return split
 
 
+def _repeat_past_key_values(past_key_values, batch_size: int):
+    """Clone and expand a batch-1 KV cache to batch_size without mutating the source."""
+    if isinstance(past_key_values, tuple):
+        return tuple(
+            tuple(t.expand(batch_size, *t.shape[1:]).contiguous() for t in layer)
+            for layer in past_key_values
+        )
+    cloned = copy.deepcopy(past_key_values)
+    if hasattr(cloned, "batch_repeat_interleave"):
+        cloned.batch_repeat_interleave(batch_size)
+        return cloned
+    if hasattr(cloned, "key_cache") and hasattr(cloned, "value_cache"):
+        cloned.key_cache = [t.expand(batch_size, *t.shape[1:]).contiguous() for t in cloned.key_cache]
+        cloned.value_cache = [t.expand(batch_size, *t.shape[1:]).contiguous() for t in cloned.value_cache]
+        return cloned
+    raise TypeError(f"unsupported past_key_values type: {type(past_key_values).__name__}")
+
+
 class EXITGemmaScorer:
     """Batch Yes/No relevance scorer using Gemma-2B-it + EXIT LoRA adapter."""
 
@@ -61,6 +82,7 @@ class EXITGemmaScorer:
         local_files_only: bool = False,
         max_input_tokens: int | None = None,
         label_mass_warning_threshold: float = 0.5,
+        use_prefix_cache: bool = False,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
@@ -76,6 +98,7 @@ class EXITGemmaScorer:
         self.load_in_4bit = bool(load_in_4bit)
         self.batch_size = int(batch_size)
         self.label_mass_warning_threshold = float(label_mass_warning_threshold)
+        self.use_prefix_cache = bool(use_prefix_cache)
         self._warned_label_mass = False
 
         cpu_runtime = str(device).startswith("cpu") or not torch.cuda.is_available()
@@ -165,9 +188,27 @@ class EXITGemmaScorer:
             "compute_dtype": "float16" if self.device.type == "cuda" else "float32",
             "batch_size": self.batch_size,
             "device": str(self.device),
+            "use_prefix_cache": self.use_prefix_cache,
         }
 
-    def score_prompt_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+    def _logits_to_yes_probs(self, last_logits) -> list[float]:
+        torch = self._torch
+        label_logits = last_logits[:, [self.yes_token_id, self.no_token_id]].float()
+        probs = torch.softmax(label_logits, dim=1)
+        if not self._warned_label_mass:
+            mass = torch.exp(
+                torch.logsumexp(label_logits, dim=1) - torch.logsumexp(last_logits.float(), dim=1)
+            )
+            if torch.any(mass < self.label_mass_warning_threshold):
+                warnings.warn(
+                    f"Low Yes/No probability mass ({mass.min().item():.4f})",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self._warned_label_mass = True
+        return probs[:, 0].detach().cpu().tolist()
+
+    def _score_full_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
         if not triples:
             return []
         torch = self._torch
@@ -198,21 +239,117 @@ class EXITGemmaScorer:
             inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
             with torch.inference_mode(), autocast():
                 logits = self.model(**inputs).logits[:, -1, :]
-                label_logits = logits[:, [self.yes_token_id, self.no_token_id]].float()
-                probs = torch.softmax(label_logits, dim=1)
-                if not self._warned_label_mass:
-                    mass = torch.exp(
-                        torch.logsumexp(label_logits, dim=1) - torch.logsumexp(logits.float(), dim=1)
-                    )
-                    if torch.any(mass < self.label_mass_warning_threshold):
-                        warnings.warn(
-                            f"Low Yes/No probability mass ({mass.min().item():.4f})",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        self._warned_label_mass = True
-            scores.extend(probs[:, 0].detach().cpu().tolist())
+                scores.extend(self._logits_to_yes_probs(logits))
         return scores
+
+    def _score_prefix_group(
+        self,
+        query: str,
+        context: str,
+        sentences: Sequence[str],
+    ) -> list[float]:
+        torch = self._torch
+        prefix_text = build_compression_prefix(query, context)
+        suffix_texts = [build_compression_suffix(sent) for sent in sentences]
+
+        prefix_enc = self.tokenizer(prefix_text, add_special_tokens=True, return_attention_mask=True)
+        prefix_ids_list = list(prefix_enc["input_ids"])
+        suffix_id_lists = [
+            list(self.tokenizer(s, add_special_tokens=False)["input_ids"])
+            for s in suffix_texts
+        ]
+
+        # Guarantee exact token-boundary equivalence with full-prompt tokenization.
+        if not prefix_ids_list or any(not ids for ids in suffix_id_lists):
+            return self._score_full_triples([(query, context, sent) for sent in sentences])
+        for s_text, s_ids in zip(suffix_texts, suffix_id_lists):
+            full_ids = self.tokenizer(prefix_text + s_text, add_special_tokens=True)["input_ids"]
+            if full_ids != prefix_ids_list + s_ids:
+                return self._score_full_triples([(query, context, sent) for sent in sentences])
+
+        prefix_len = len(prefix_ids_list)
+        max_total = prefix_len + max(len(ids) for ids in suffix_id_lists)
+        if self.max_input_tokens is not None and max_total > self.max_input_tokens:
+            raise ValueError(
+                f"EXIT prompt length {max_total} exceeds model limit {self.max_input_tokens}"
+            )
+
+        autocast = (
+            (lambda: torch.autocast(device_type="cuda", dtype=torch.float16))
+            if self.device.type == "cuda"
+            else nullcontext
+        )
+        prefix_ids = torch.tensor([prefix_ids_list], dtype=torch.long, device=self.device)
+        prefix_mask = torch.ones((1, prefix_len), dtype=torch.long, device=self.device)
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+
+        with torch.inference_mode(), autocast():
+            prefix_out = self.model(input_ids=prefix_ids, attention_mask=prefix_mask, use_cache=True)
+            prefix_kv = prefix_out.past_key_values
+
+        scores: list[float] = []
+        for start in range(0, len(suffix_id_lists), self.batch_size):
+            chunk = suffix_id_lists[start : start + self.batch_size]
+            bsz = len(chunk)
+            max_suffix_len = max(len(ids) for ids in chunk)
+            suffix_ids = torch.full((bsz, max_suffix_len), pad_id, dtype=torch.long, device=self.device)
+            suffix_mask = torch.zeros((bsz, max_suffix_len), dtype=torch.long, device=self.device)
+            suffix_lengths = torch.empty((bsz,), dtype=torch.long, device=self.device)
+            for row, ids in enumerate(chunk):
+                row_len = len(ids)
+                suffix_ids[row, :row_len] = torch.tensor(ids, dtype=torch.long, device=self.device)
+                suffix_mask[row, :row_len] = 1
+                suffix_lengths[row] = row_len
+
+            full_mask = torch.cat(
+                [torch.ones((bsz, prefix_len), dtype=torch.long, device=self.device), suffix_mask],
+                dim=1,
+            )
+            cache_position = torch.arange(
+                prefix_len, prefix_len + max_suffix_len, dtype=torch.long, device=self.device
+            )
+            position_ids = cache_position.unsqueeze(0).expand(bsz, max_suffix_len)
+            chunk_kv = _repeat_past_key_values(prefix_kv, bsz)
+
+            with torch.inference_mode(), autocast():
+                out = self.model(
+                    input_ids=suffix_ids,
+                    attention_mask=full_mask,
+                    position_ids=position_ids,
+                    cache_position=cache_position,
+                    past_key_values=chunk_kv,
+                    use_cache=True,
+                )
+                row_idx = torch.arange(bsz, device=self.device)
+                last_logits = out.logits[row_idx, suffix_lengths - 1, :]
+                scores.extend(self._logits_to_yes_probs(last_logits))
+        return scores
+
+    def score_prompt_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+        if not triples:
+            return []
+        if not self.use_prefix_cache:
+            return self._score_full_triples(triples)
+
+        groups: dict[tuple[str, str], list[int]] = {}
+        for idx, (q, ctx, _sent) in enumerate(triples):
+            groups.setdefault((q, ctx), []).append(idx)
+
+        results = [0.0] * len(triples)
+        singleton_indices: list[int] = []
+        for (q, ctx), indices in groups.items():
+            if len(indices) >= 2:
+                group_scores = self._score_prefix_group(q, ctx, [triples[i][2] for i in indices])
+                for i, score in zip(indices, group_scores):
+                    results[i] = score
+            else:
+                singleton_indices.extend(indices)
+
+        if singleton_indices:
+            singleton_scores = self._score_full_triples([triples[i] for i in singleton_indices])
+            for i, score in zip(singleton_indices, singleton_scores):
+                results[i] = score
+        return results
 
     def score_candidates(self, question: str, candidates: Sequence[SentenceCandidate]) -> list[float]:
         if not candidates:

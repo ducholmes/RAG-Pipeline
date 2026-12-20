@@ -9,16 +9,20 @@ from typing import Callable, Iterable, Sequence
 from rag_pipeline.types import Document
 
 
-COMPRESSION_PROMPT_TEMPLATE = """<start_of_turn>user
+COMPRESSION_PREFIX_TEMPLATE = """<start_of_turn>user
 Query:
 {query}
 Full context:
 {context}
 Sentence:
-{sentence}
+"""
+
+COMPRESSION_SUFFIX_TEMPLATE = """{sentence}
 Is this sentence useful in answering the query? Answer only "Yes" or "No".<end_of_turn>
 <start_of_turn>model
 """
+
+COMPRESSION_PROMPT_TEMPLATE = COMPRESSION_PREFIX_TEMPLATE + COMPRESSION_SUFFIX_TEMPLATE
 
 
 @dataclass(frozen=True)
@@ -207,13 +211,19 @@ def resolve_variant_config(
     )
 
 
+def build_compression_prefix(query: str, context: str) -> str:
+    """Render the shared prefix of EXIT's Table 6 prompt for one document."""
+    return COMPRESSION_PREFIX_TEMPLATE.format(query=query, context=context)
+
+
+def build_compression_suffix(sentence: str) -> str:
+    """Render the sentence-specific suffix of EXIT's Table 6 prompt."""
+    return COMPRESSION_SUFFIX_TEMPLATE.format(sentence=sentence)
+
+
 def build_compression_prompt(query: str, context: str, sentence: str) -> str:
     """Render EXIT's Table 6 sentence-relevance prompt."""
-    return COMPRESSION_PROMPT_TEMPLATE.format(
-        query=query,
-        context=context,
-        sentence=sentence,
-    )
+    return build_compression_prefix(query, context) + build_compression_suffix(sentence)
 
 
 def prepare_candidates(

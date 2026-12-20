@@ -165,6 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sentence splitter: repo rule-based sentencizer or HF en_core_web_sm senter",
     )
     parser.add_argument("--compressor_batch_size", type=_positive_int, default=16)
+    parser.add_argument(
+        "--prefix_cache",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Reuse document-level Shared-Prefix KV-Cache in EXITGemmaScorer to accelerate compression",
+    )
     parser.add_argument("--max_compressor_tokens", type=_positive_int)
     parser.add_argument(
         "--save_scores",
@@ -264,6 +270,7 @@ def main(argv=None) -> int:
                     cache_dir=args.cache_dir,
                     local_files_only=args.local_files_only,
                     max_input_tokens=args.max_compressor_tokens,
+                    use_prefix_cache=args.prefix_cache,
                 )
             method = CachedScoreEXITMethod(
                 args.scores_cache,
@@ -285,6 +292,7 @@ def main(argv=None) -> int:
                 cache_dir=args.cache_dir,
                 local_files_only=args.local_files_only,
                 max_input_tokens=args.max_compressor_tokens,
+                use_prefix_cache=args.prefix_cache,
             )
             method = EXITMethod(
                 scorer,

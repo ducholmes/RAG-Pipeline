@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ import methods.exit as exit_package
 from methods.exit import (
     VARIANT_PRESETS,
     CachedScoreEXITMethod,
+    EXITGemmaScorer,
     EXITMethod,
     EXITVariantConfig,
     assemble_context,
@@ -513,6 +515,112 @@ class EXITMethodAndCLITests(unittest.TestCase):
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
         self.assertIn("--variant", help_result.stdout)
         self.assertIn("--scores_cache", help_result.stdout)
+        self.assertIn("--prefix_cache", help_result.stdout)
+
+        parser = run_exit.build_parser()
+        parsed_on = parser.parse_args(
+            ["--input", "a.jsonl", "--output_dir", "out", "--reader_model", "m", "--prefix_cache"]
+        )
+        self.assertTrue(parsed_on.prefix_cache)
+        parsed_default = parser.parse_args(
+            ["--input", "a.jsonl", "--output_dir", "out", "--reader_model", "m"]
+        )
+        self.assertFalse(parsed_default.prefix_cache)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("transformers") is not None,
+        "requires torch and transformers",
+    )
+    def test_prefix_cache_matches_full_scoring_on_tiny_gemma(self) -> None:
+        import torch
+        from transformers import GemmaConfig, GemmaForCausalLM
+
+        torch.manual_seed(0)
+        vocab_size = 128
+        config = GemmaConfig(
+            vocab_size=vocab_size,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            max_position_embeddings=256,
+        )
+        model = GemmaForCausalLM(config).eval()
+
+        class TinyCharTokenizer:
+            pad_token_id = 0
+            bos_token_id = 1
+
+            def __call__(
+                self,
+                texts,
+                *,
+                return_tensors=None,
+                padding=False,
+                truncation=False,
+                return_attention_mask=True,
+                add_special_tokens=True,
+            ):
+                single = isinstance(texts, str)
+                items = [texts] if single else list(texts)
+                encoded = []
+                for text in items:
+                    ids = [((ord(ch) % (vocab_size - 4)) + 4) for ch in text]
+                    if add_special_tokens:
+                        ids = [self.bos_token_id] + ids
+                    encoded.append(ids)
+                if single and return_tensors is None:
+                    out = {"input_ids": encoded[0]}
+                    if return_attention_mask:
+                        out["attention_mask"] = [1] * len(encoded[0])
+                    return out
+                max_len = max(len(ids) for ids in encoded)
+                padded, masks = [], []
+                for ids in encoded:
+                    pad_len = max_len - len(ids) if padding else 0
+                    padded.append([self.pad_token_id] * pad_len + ids)
+                    masks.append([0] * pad_len + [1] * len(ids))
+                out = {"input_ids": padded}
+                if return_attention_mask:
+                    out["attention_mask"] = masks
+                if return_tensors == "pt":
+                    out = {k: torch.tensor(v, dtype=torch.long) for k, v in out.items()}
+                return out
+
+        def _make_scorer(use_prefix_cache: bool) -> EXITGemmaScorer:
+            scorer = object.__new__(EXITGemmaScorer)
+            scorer._torch = torch
+            scorer.model = model
+            scorer.tokenizer = TinyCharTokenizer()
+            scorer.device = torch.device("cpu")
+            scorer.batch_size = 2  # Force multiple chunks per shared prefix
+            scorer.yes_token_id = 2
+            scorer.no_token_id = 3
+            scorer.max_input_tokens = 256
+            scorer.label_mass_warning_threshold = 0.0
+            scorer._warned_label_mass = True
+            scorer.use_prefix_cache = use_prefix_cache
+            return scorer
+
+        triples = [
+            ("Q?", "Doc A", "Short."),
+            ("Q?", "Doc A", "A medium length sentence here."),
+            ("Q?", "Doc A", "Third."),
+            ("Q?", "Doc A", "Fourth sentence with extra words to vary padding."),
+            ("Q?", "Doc A", "Fifth!"),
+            ("Q?", "Singleton Doc", "Only one sentence in this doc."),
+            ("Q?", "Doc B", "B one."),
+            ("Q?", "Doc B", "B two is slightly longer."),
+        ]
+
+        ref_scores = _make_scorer(False).score_prompt_triples(triples)
+        cached_scores = _make_scorer(True).score_prompt_triples(triples)
+        self.assertEqual(len(cached_scores), len(ref_scores))
+        max_diff = max(abs(a - b) for a, b in zip(ref_scores, cached_scores))
+        self.assertLess(max_diff, 1e-4, f"prefix cache diverged: max_diff={max_diff}")
 
 
 if __name__ == "__main__":
