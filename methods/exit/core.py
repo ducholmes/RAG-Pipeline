@@ -49,14 +49,26 @@ class EXITVariantConfig:
     min_sentences_fallback: int = 0
     deduplicate_sentences: bool = False
     group_by_title: bool = False
+    bridge_rescore: bool = False
+    bridge_prompt_mode: str = "context"
+    bridge_max_docs: int = 3
+    bridge_min_anchor_score: float = 0.5
+    bridge_threshold: float = 0.5
+    bridge_require_novel_entity: bool = True
 
     def __post_init__(self) -> None:
         _validate_probability(self.threshold, "threshold")
         _validate_probability(self.soft_threshold, "soft_threshold")
+        _validate_probability(self.bridge_min_anchor_score, "bridge_min_anchor_score")
+        _validate_probability(self.bridge_threshold, "bridge_threshold")
         if type(self.min_docs) is not int or self.min_docs < 0:
             raise ValueError("min_docs must be a nonnegative integer")
         if type(self.min_sentences_fallback) is not int or self.min_sentences_fallback < 0:
             raise ValueError("min_sentences_fallback must be a nonnegative integer")
+        if self.bridge_prompt_mode not in {"context", "query"}:
+            raise ValueError("bridge_prompt_mode must be 'context' or 'query'")
+        if type(self.bridge_max_docs) is not int or self.bridge_max_docs < 0:
+            raise ValueError("bridge_max_docs must be a nonnegative integer")
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -118,6 +130,30 @@ VARIANT_PRESETS: dict[str, EXITVariantConfig] = {
         group_by_title=True,
         rerank_by_max_score=True,
     ),
+    "exit_bridge_ctx": EXITVariantConfig(
+        threshold=0.5,
+        include_title=True,
+        deduplicate_sentences=True,
+        group_by_title=True,
+        bridge_rescore=True,
+        bridge_prompt_mode="context",
+        bridge_max_docs=3,
+        bridge_min_anchor_score=0.5,
+        bridge_threshold=0.5,
+        bridge_require_novel_entity=True,
+    ),
+    "exit_bridge_query": EXITVariantConfig(
+        threshold=0.5,
+        include_title=True,
+        deduplicate_sentences=True,
+        group_by_title=True,
+        bridge_rescore=True,
+        bridge_prompt_mode="query",
+        bridge_max_docs=3,
+        bridge_min_anchor_score=0.5,
+        bridge_threshold=0.5,
+        bridge_require_novel_entity=True,
+    ),
 }
 
 
@@ -132,6 +168,12 @@ def resolve_variant_config(
     min_sentences_fallback: int | None = None,
     deduplicate_sentences: bool | None = None,
     group_by_title: bool | None = None,
+    bridge_rescore: bool | None = None,
+    bridge_prompt_mode: str | None = None,
+    bridge_max_docs: int | None = None,
+    bridge_min_anchor_score: float | None = None,
+    bridge_threshold: float | None = None,
+    bridge_require_novel_entity: bool | None = None,
 ) -> EXITVariantConfig:
     """Start from a named preset and apply any explicit CLI overrides."""
     if variant not in VARIANT_PRESETS:
@@ -150,6 +192,18 @@ def resolve_variant_config(
             base.deduplicate_sentences if deduplicate_sentences is None else bool(deduplicate_sentences)
         ),
         group_by_title=base.group_by_title if group_by_title is None else bool(group_by_title),
+        bridge_rescore=base.bridge_rescore if bridge_rescore is None else bool(bridge_rescore),
+        bridge_prompt_mode=base.bridge_prompt_mode if bridge_prompt_mode is None else str(bridge_prompt_mode),
+        bridge_max_docs=base.bridge_max_docs if bridge_max_docs is None else int(bridge_max_docs),
+        bridge_min_anchor_score=(
+            base.bridge_min_anchor_score if bridge_min_anchor_score is None else float(bridge_min_anchor_score)
+        ),
+        bridge_threshold=base.bridge_threshold if bridge_threshold is None else float(bridge_threshold),
+        bridge_require_novel_entity=(
+            base.bridge_require_novel_entity
+            if bridge_require_novel_entity is None
+            else bool(bridge_require_novel_entity)
+        ),
     )
 
 

@@ -107,6 +107,42 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override grouping selected chunks sharing the same non-empty title into one block",
     )
+    parser.add_argument(
+        "--bridge_rescore",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override Stage-2 selective bridge-conditioned rescoring for dropped multi-hop docs",
+    )
+    parser.add_argument(
+        "--bridge_prompt_mode",
+        choices=("context", "query"),
+        default=None,
+        help="Override how the Hop-1 bridge anchor sentence is injected into the Stage-2 prompt",
+    )
+    parser.add_argument(
+        "--bridge_max_docs",
+        type=_nonnegative_int,
+        default=None,
+        help="Override maximum number of dropped bridge candidate documents rescored per question",
+    )
+    parser.add_argument(
+        "--bridge_min_anchor_score",
+        type=_probability,
+        default=None,
+        help="Override minimum Stage-1 sentence score eligible as a bridge anchor clue",
+    )
+    parser.add_argument(
+        "--bridge_threshold",
+        type=_probability,
+        default=None,
+        help="Override Stage-2 relevance threshold to rescue sentences from bridge candidate docs",
+    )
+    parser.add_argument(
+        "--bridge_require_novel_entity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override requiring bridge entity not to already appear in the query text",
+    )
 
     # Live EXIT Gemma-2B scorer controls
     parser.add_argument("--compressor_base_model", default="google/gemma-2b-it")
@@ -186,6 +222,12 @@ def main(argv=None) -> int:
             min_sentences_fallback=args.min_sentences_fallback,
             deduplicate_sentences=args.deduplicate_sentences,
             group_by_title=args.group_by_title,
+            bridge_rescore=args.bridge_rescore,
+            bridge_prompt_mode=args.bridge_prompt_mode,
+            bridge_max_docs=args.bridge_max_docs,
+            bridge_min_anchor_score=args.bridge_min_anchor_score,
+            bridge_threshold=args.bridge_threshold,
+            bridge_require_novel_entity=args.bridge_require_novel_entity,
         )
         if not args.resume:
             new_directory(args.output_dir)
@@ -195,8 +237,8 @@ def main(argv=None) -> int:
             raise ValueError("live mode requires --index_dir and --passages")
         if args.scores_cache and args.mode == "live":
             raise ValueError("--scores_cache is only supported in cached mode")
-        if args.scores_cache and args.save_scores:
-            raise ValueError("--scores_cache cannot be combined with --save_scores")
+        if args.scores_cache and args.save_scores and not variant_config.bridge_rescore:
+            raise ValueError("--scores_cache cannot be combined with --save_scores unless --bridge_rescore is enabled")
         if args.scores_cache:
             for cache_path in args.scores_cache:
                 if not Path(cache_path).is_file():
@@ -208,10 +250,27 @@ def main(argv=None) -> int:
         )
 
         if args.scores_cache:
+            bridge_scorer = None
+            if variant_config.bridge_rescore:
+                compressor_device = args.compressor_device or args.reader_device
+                bridge_scorer = EXITGemmaScorer(
+                    base_model=args.compressor_base_model,
+                    adapter=args.compressor_adapter or None,
+                    base_revision=args.compressor_base_revision,
+                    adapter_revision=args.compressor_adapter_revision,
+                    device=compressor_device,
+                    load_in_4bit=not args.no_4bit,
+                    batch_size=args.compressor_batch_size,
+                    cache_dir=args.cache_dir,
+                    local_files_only=args.local_files_only,
+                    max_input_tokens=args.max_compressor_tokens,
+                )
             method = CachedScoreEXITMethod(
                 args.scores_cache,
                 variant_config,
                 source_label=args.scores_source_label,
+                bridge_scorer=bridge_scorer,
+                save_scores_path=args.save_scores if variant_config.bridge_rescore else None,
             )
         else:
             compressor_device = args.compressor_device or args.reader_device

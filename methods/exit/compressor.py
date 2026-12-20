@@ -10,6 +10,7 @@ import warnings
 
 from rag_pipeline.types import Document
 
+from .bridge import apply_bridge_rescoring
 from .core import (
     EXITVariantConfig,
     SentenceCandidate,
@@ -166,8 +167,8 @@ class EXITGemmaScorer:
             "device": str(self.device),
         }
 
-    def score_candidates(self, question: str, candidates: Sequence[SentenceCandidate]) -> list[float]:
-        if not candidates:
+    def score_prompt_triples(self, triples: Sequence[tuple[str, str, str]]) -> list[float]:
+        if not triples:
             return []
         torch = self._torch
         scores: list[float] = []
@@ -176,11 +177,11 @@ class EXITGemmaScorer:
             if self.device.type == "cuda"
             else nullcontext
         )
-        for start in range(0, len(candidates), self.batch_size):
-            batch = candidates[start : start + self.batch_size]
+        for start in range(0, len(triples), self.batch_size):
+            batch = triples[start : start + self.batch_size]
             prompts = [
-                build_compression_prompt(question, candidate.context, candidate.sentence)
-                for candidate in batch
+                build_compression_prompt(q, ctx, sent)
+                for q, ctx, sent in batch
             ]
             inputs = self.tokenizer(
                 prompts,
@@ -213,6 +214,54 @@ class EXITGemmaScorer:
             scores.extend(probs[:, 0].detach().cpu().tolist())
         return scores
 
+    def score_candidates(self, question: str, candidates: Sequence[SentenceCandidate]) -> list[float]:
+        if not candidates:
+            return []
+        return self.score_prompt_triples(
+            [(question, candidate.context, candidate.sentence) for candidate in candidates]
+        )
+
+
+def _load_saved_keys(save_scores_path: Path | None) -> set[tuple[str, tuple[str, ...]]]:
+    saved_keys: set[tuple[str, tuple[str, ...]]] = set()
+    if save_scores_path is not None:
+        save_scores_path.parent.mkdir(parents=True, exist_ok=True)
+        if save_scores_path.exists():
+            with save_scores_path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    if line.strip():
+                        row = json.loads(line)
+                        saved_keys.add(_cache_key(row["query"], row.get("doc_ids")))
+    return saved_keys
+
+
+def _append_score_row(
+    save_scores_path: Path | None,
+    saved_keys: set[tuple[str, tuple[str, ...]]],
+    query: str,
+    documents: Sequence[Document],
+    candidates: Sequence[SentenceCandidate],
+    scores: Sequence[float],
+) -> None:
+    if save_scores_path is None:
+        return
+    doc_ids = tuple(doc.id for doc in documents)
+    key = _cache_key(query, doc_ids)
+    if key in saved_keys:
+        return
+    saved_keys.add(key)
+    payload = {
+        "query": query,
+        "doc_ids": list(doc_ids),
+        "sentences": [c.sentence for c in candidates],
+        "relevance_scores": [float(s) for s in scores],
+        "document_indices": [c.document_index for c in candidates],
+        "sentence_indices": [c.sentence_index for c in candidates],
+    }
+    with save_scores_path.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
+        stream.flush()
+
 
 class EXITMethod:
     """RAGPipeline-compatible callable: (question, list[Document]) -> str."""
@@ -231,16 +280,7 @@ class EXITMethod:
         self.splitter_name = splitter_name
         self.sentence_splitter = sentence_splitter or make_spacy_splitter(splitter_name)
         self.save_scores_path = Path(save_scores_path) if save_scores_path is not None else None
-        self._saved_keys: set[tuple[str, tuple[str, ...]]] = set()
-        if self.save_scores_path is not None:
-            self.save_scores_path.parent.mkdir(parents=True, exist_ok=True)
-            if self.save_scores_path.exists():
-                with self.save_scores_path.open(encoding="utf-8") as stream:
-                    for line in stream:
-                        if line.strip():
-                            row = json.loads(line)
-                            key = _cache_key(row["query"], row.get("doc_ids"))
-                            self._saved_keys.add(key)
+        self._saved_keys = _load_saved_keys(self.save_scores_path)
 
     @property
     def method_config(self) -> dict:
@@ -254,23 +294,9 @@ class EXITMethod:
     def __call__(self, question: str, documents: list[Document]) -> str:
         query = question.strip()
         candidates = prepare_candidates(documents, self.sentence_splitter)
-        scores = self.scorer.score_candidates(query, candidates)
-        if self.save_scores_path is not None:
-            doc_ids = tuple(doc.id for doc in documents)
-            key = _cache_key(query, doc_ids)
-            if key not in self._saved_keys:
-                self._saved_keys.add(key)
-                payload = {
-                    "query": query,
-                    "doc_ids": list(doc_ids),
-                    "sentences": [c.sentence for c in candidates],
-                    "relevance_scores": [float(s) for s in scores],
-                    "document_indices": [c.document_index for c in candidates],
-                    "sentence_indices": [c.sentence_index for c in candidates],
-                }
-                with self.save_scores_path.open("a", encoding="utf-8", newline="\n") as stream:
-                    stream.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
-                    stream.flush()
+        stage1_scores = self.scorer.score_candidates(query, candidates)
+        scores, _ = apply_bridge_rescoring(query, candidates, stage1_scores, self.scorer, self.config)
+        _append_score_row(self.save_scores_path, self._saved_keys, query, documents, candidates, scores)
         context, _, _ = assemble_context(candidates, scores, self.config)
         return context
 
@@ -293,6 +319,8 @@ class CachedScoreEXITMethod:
         config: EXITVariantConfig,
         *,
         source_label: str = "cached_scores",
+        bridge_scorer=None,
+        save_scores_path: str | Path | None = None,
     ) -> None:
         if isinstance(cache_paths, (str, Path)):
             paths = [Path(cache_paths)]
@@ -300,9 +328,14 @@ class CachedScoreEXITMethod:
             paths = [Path(p) for p in cache_paths]
         if not paths:
             raise ValueError("at least one score cache file is required")
+        if config.bridge_rescore and bridge_scorer is None:
+            raise ValueError("bridge_rescore requires a live bridge_scorer")
         self.cache_paths = paths
         self.config = config
         self.source_label = source_label
+        self.bridge_scorer = bridge_scorer
+        self.save_scores_path = Path(save_scores_path) if save_scores_path is not None else None
+        self._saved_keys = _load_saved_keys(self.save_scores_path)
         self._by_exact: dict[tuple[str, tuple[str, ...]], tuple[list[str], list[float], list[int]]] = {}
         self._by_query: dict[str, tuple[list[str], list[float], list[int]]] = {}
         self._ambiguous_queries: set[str] = set()
@@ -340,12 +373,15 @@ class CachedScoreEXITMethod:
 
     @property
     def method_config(self) -> dict:
-        return {
+        cfg = {
             "mode": "cached_scores",
             "source_label": self.source_label,
             "cache_files": [path.name for path in self.cache_paths],
             "variant": self.config.to_dict(),
         }
+        if self.bridge_scorer is not None:
+            cfg["bridge_scorer"] = getattr(self.bridge_scorer, "metadata", None)
+        return cfg
 
     def __call__(self, question: str, documents: list[Document]) -> str:
         query = question.strip()
@@ -366,16 +402,26 @@ class CachedScoreEXITMethod:
             sent_idx = sent_counter.get(doc_idx, 0)
             sent_counter[doc_idx] = sent_idx + 1
             title = (documents[doc_idx].title or "").strip()
+            doc_text = documents[doc_idx].text.strip()
+            context = f"{title}\n{doc_text}" if title else doc_text
             candidates.append(
                 SentenceCandidate(
                     document_index=doc_idx,
                     sentence_index=sent_idx,
                     title=title,
-                    context="",
+                    context=context,
                     sentence=sentence,
                 )
             )
             filtered_scores.append(score)
 
-        context, _, _ = assemble_context(candidates, filtered_scores, self.config)
+        if self.config.bridge_rescore:
+            final_scores, _ = apply_bridge_rescoring(
+                query, candidates, filtered_scores, self.bridge_scorer, self.config
+            )
+        else:
+            final_scores = filtered_scores
+
+        _append_score_row(self.save_scores_path, self._saved_keys, query, documents, candidates, final_scores)
+        context, _, _ = assemble_context(candidates, final_scores, self.config)
         return context
