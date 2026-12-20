@@ -730,12 +730,13 @@ def build_training_groups(
     *,
     mode: str = "utility_dpo",
     threshold: float = 0.5,
-    gold_hneg_ratio: float = 0.5,
-    dneg_ratio: float = 1.0,
+    gold_hneg_ratio: float = 0.35,
+    dneg_ratio: float = 0.65,
     max_sents_per_query: int = 12,
     max_pairs_per_query: int = 6,
-    alpha_pos: float = 1.5,
-    alpha_neg: float = 2.0,
+    pos_base_weight: float = 1.25,
+    alpha_pos: float = 2.0,
+    alpha_neg: float = 1.5,
     alpha_pair: float = 1.5,
     u_max: float = 2.0,
     toxic_eps: float = 0.02,
@@ -827,12 +828,28 @@ def build_training_groups(
         remaining = max_sents_per_query - len(selected_pos)
         n_pos = len(selected_pos)
 
-        want_gold_hneg = min(len(gold_hneg_pool), max(1, math.ceil(gold_hneg_ratio * n_pos)))
-        want_dneg = min(len(dneg_pool), max(2, math.ceil(dneg_ratio * n_pos)))
+        total_neg_ratio = max(0.0, gold_hneg_ratio + dneg_ratio)
+        neg_budget = (
+            min(remaining, max(1, int(round(total_neg_ratio * n_pos))))
+            if total_neg_ratio > 0 and remaining > 0
+            else 0
+        )
+        dneg_share = (dneg_ratio / total_neg_ratio) if total_neg_ratio > 0 else 0.0
+        base_dneg = (
+            max(1, int(round(neg_budget * dneg_share)))
+            if (dneg_ratio > 0 and neg_budget > 0)
+            else 0
+        )
+        if mode == "utility_dpo":
+            n_toxic = sum(1 for x in dneg_pool if x["toxicity"] > toxic_eps)
+            want_dneg = min(len(dneg_pool), neg_budget, max(base_dneg, n_toxic))
+        else:
+            want_dneg = min(len(dneg_pool), neg_budget, base_dneg)
 
-        # Fit both negative pools into the remaining budget while favoring distractor negatives.
-        take_dneg = min(want_dneg, remaining)
-        take_gold_hneg = min(want_gold_hneg, remaining - take_dneg)
+        take_dneg = want_dneg
+        take_gold_hneg = min(len(gold_hneg_pool), neg_budget - take_dneg)
+        if take_dneg + take_gold_hneg < neg_budget:
+            take_dneg = min(len(dneg_pool), neg_budget - take_gold_hneg)
         selected_gold_hneg = gold_hneg_pool[:take_gold_hneg]
         selected_dneg = dneg_pool[:take_dneg]
 
@@ -850,7 +867,7 @@ def build_training_groups(
                         if raw_item["ref_prob"] < threshold
                         else 0.5 * raw_item["essentiality"]
                     )
-                    weight = 1.0 + alpha_pos * min(u_max, max(0.0, bonus))
+                    weight = pos_base_weight + alpha_pos * min(u_max, max(0.0, bonus))
                 elif kind == "distractor_neg":
                     weight = 1.0 + alpha_neg * min(u_max, max(0.0, sent_toxicity))
                 else:

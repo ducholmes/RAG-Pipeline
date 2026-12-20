@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--max_seq_length", type=_positive_int, default=2048)
 
-    parser.add_argument("--kl_weight", type=float, default=0.1)
+    parser.add_argument("--kl_weight", type=float, default=0.2)
     parser.add_argument("--dpo_weight", type=float, default=0.5)
     parser.add_argument("--dpo_beta", type=float, default=0.5)
     parser.add_argument("--ref_margin_clip", type=float, default=10.0)

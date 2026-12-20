@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import copy
+import inspect
 import json
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -21,6 +22,17 @@ from .core import (
     build_compression_suffix,
     prepare_candidates,
 )
+
+
+def _supports_logits_to_keep(model) -> bool:
+    """Return True when the underlying causal LM forward accepts ``logits_to_keep``."""
+    get_base = getattr(model, "get_base_model", None)
+    target = get_base() if callable(get_base) else model
+    try:
+        params = inspect.signature(target.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    return "logits_to_keep" in params
 
 
 def make_spacy_splitter(mode: str = "sentencizer") -> Callable[[str], Iterable[str]]:
@@ -150,6 +162,7 @@ class EXITGemmaScorer:
         self.model.eval()
 
         self.device = next(self.model.parameters()).device
+        self._use_logits_to_keep = _supports_logits_to_keep(self.model)
         self.yes_token_id = self._single_token_id("Yes")
         self.no_token_id = self._single_token_id("No")
         model_limit = self._resolve_model_limit()
@@ -248,7 +261,10 @@ class EXITGemmaScorer:
                 )
             inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
             with torch.inference_mode(), autocast():
-                logits = self.model(**inputs).logits[:, -1, :]
+                if getattr(self, "_use_logits_to_keep", False):
+                    logits = self.model(**inputs, logits_to_keep=1).logits[:, -1, :]
+                else:
+                    logits = self.model(**inputs).logits[:, -1, :]
                 results.extend(self._logits_to_probs_and_margins(logits))
         return results
 

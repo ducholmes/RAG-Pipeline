@@ -15,6 +15,7 @@ import random
 from typing import Any, Mapping, Sequence
 import warnings
 
+from .compressor import _supports_logits_to_keep
 from .core import build_compression_prompt
 from .utility_data import load_jsonl_records
 
@@ -44,7 +45,7 @@ class UtilityTrainConfig:
     grad_accum_queries: int = 8
     max_grad_norm: float = 1.0
     max_seq_length: int = 2048
-    kl_weight: float = 0.1
+    kl_weight: float = 0.2
     dpo_weight: float = 0.5
     dpo_beta: float = 0.5
     ref_margin_clip: float = 10.0
@@ -338,6 +339,7 @@ def evaluate_groups(
     mass_sum = 0.0
     sent_count = 0
 
+    use_ltk = _supports_logits_to_keep(model)
     with torch.inference_mode():
         for group in tokenized_groups:
             input_ids, attention_mask = _collate_left_padded(group["input_id_lists"], pad_token_id, dev)
@@ -345,7 +347,14 @@ def evaluate_groups(
             ref_margins = torch.tensor(group["ref_margins"], dtype=torch.float32, device=dev)
             weights = torch.tensor(group["weights"], dtype=torch.float32, device=dev)
             with autocast():
-                last_logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, -1, :]
+                if use_ltk:
+                    last_logits = model(
+                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=1
+                    ).logits[:, -1, :]
+                else:
+                    last_logits = model(
+                        input_ids=input_ids, attention_mask=attention_mask
+                    ).logits[:, -1, :]
 
             _, m = compute_group_loss(
                 last_logits,
@@ -521,6 +530,7 @@ def train_utility_adapter(config: UtilityTrainConfig) -> dict[str, Any]:
         model.save_pretrained(str(best_adapter_dir))
         tokenizer.save_pretrained(str(best_adapter_dir))
 
+    use_ltk = _supports_logits_to_keep(model)
     model.train()
     for step in range(total_steps):
         lr_scale = _lr_multiplier(step, total_steps, warmup_steps)
@@ -547,7 +557,14 @@ def train_utility_adapter(config: UtilityTrainConfig) -> dict[str, Any]:
             weights = torch.tensor(group["weights"], dtype=torch.float32, device=dev)
 
             with autocast():
-                last_logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, -1, :]
+                if use_ltk:
+                    last_logits = model(
+                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=1
+                    ).logits[:, -1, :]
+                else:
+                    last_logits = model(
+                        input_ids=input_ids, attention_mask=attention_mask
+                    ).logits[:, -1, :]
                 loss, m = compute_group_loss(
                     last_logits,
                     labels,

@@ -245,11 +245,18 @@ class PurePythonUtilityTests(unittest.TestCase):
             "question": "Who voiced Sonic in 1999?",
             "answer": "Ryan Drummond",
             "context": [
-                ["Sonic Adventure", ["Sonic Adventure released in 1999.", "Ryan Drummond voiced Sonic."]],
+                [
+                    "Sonic Adventure",
+                    [
+                        "Sonic Adventure released in 1999.",
+                        "Ryan Drummond voiced Sonic.",
+                        "Extra gold non-supporting sentence.",
+                    ],
+                ],
                 ["Toxic Distractor", ["Winnie the Pooh actor voiced someone.", "Sonic was popular."]],
                 ["Benign Distractor", ["Another game existed.", "It sold well."]],
             ],
-            "supporting_facts": [["Sonic Adventure", 1]],
+            "supporting_facts": [["Sonic Adventure", 0], ["Sonic Adventure", 1]],
         }
         ex = normalize_hotpot_example(raw_row)
         assert ex is not None
@@ -259,6 +266,7 @@ class PurePythonUtilityTests(unittest.TestCase):
                 table = {
                     "Sonic Adventure released in 1999.": (0.80, 1.386),
                     "Ryan Drummond voiced Sonic.": (0.30, -0.847),  # Missed gold supporting sentence!
+                    "Extra gold non-supporting sentence.": (0.65, 0.619),
                     "Winnie the Pooh actor voiced someone.": (0.92, 2.442),  # High-score toxic FP!
                     "Sonic was popular.": (0.20, -1.386),
                     "Another game existed.": (0.75, 1.099),  # High-score benign FP!
@@ -291,23 +299,41 @@ class PurePythonUtilityTests(unittest.TestCase):
         self.assertAlmostEqual(du["1"]["toxicity"], 1.2, places=6)
         self.assertAlmostEqual(du["2"]["toxicity"], 0.0, places=6)
 
-        # A1 (sft): all weights == 1.0, pairs == []
+        # A1 (sft): exact 50:50 Pos:Neg balance, all weights == 1.0, pairs == []
         a1_tr, _a1_va, a1_stats = build_training_groups(util_records, mode="sft")
         self.assertEqual(len(a1_tr), 1)
+        self.assertEqual(a1_stats["pos_sents"], 2)
+        self.assertEqual(a1_stats["gold_hneg_sents"] + a1_stats["distractor_neg_sents"], 2)
+        self.assertEqual(a1_stats["distractor_neg_sents"], 1)
+        self.assertEqual(a1_stats["gold_hneg_sents"], 1)
         self.assertEqual(a1_tr[0]["pairs"], [])
         self.assertTrue(all(item["weight"] == 1.0 for item in a1_tr[0]["items"]))
         self.assertEqual(a1_stats["total_pairs"], 0)
 
-        # A2 (utility_dpo): toxic distractor ranked first with weight > benign & pairs generated
+        # A2 (utility_dpo): exact 50:50 balance, pos_base_weight >= 1.25, toxic dneg first with weight > 1.0
         a2_tr, _a2_va, a2_stats = build_training_groups(util_records, mode="utility_dpo")
         self.assertEqual(len(a2_tr), 1)
+        self.assertEqual(a2_stats["pos_sents"], 2)
+        self.assertEqual(a2_stats["gold_hneg_sents"] + a2_stats["distractor_neg_sents"], 2)
         self.assertGreater(a2_stats["total_pairs"], 0)
         dneg_items = [x for x in a2_tr[0]["items"] if x["kind"] == "distractor_neg"]
-        self.assertGreaterEqual(len(dneg_items), 2)
         self.assertEqual(dneg_items[0]["sentence"], "Winnie the Pooh actor voiced someone.")
-        self.assertGreater(dneg_items[0]["weight"], dneg_items[1]["weight"])
+        self.assertGreater(dneg_items[0]["weight"], 1.0)
         pos_items = [x for x in a2_tr[0]["items"] if x["kind"] == "pos"]
-        self.assertGreater(pos_items[0]["weight"], 1.0)
+        self.assertTrue(all(item["weight"] >= 1.25 for item in pos_items))
+        self.assertGreater(max(item["weight"] for item in pos_items), 1.25)
+
+        # When 2 distractor sentences are toxic, A2 keeps both within neg_budget == 2.
+        two_toxic_rec = json.loads(json.dumps(util_records[0]))
+        for para in two_toxic_rec["paragraphs"]:
+            if para["title"] == "Benign Distractor":
+                two_toxic_rec["doc_utilities"][str(para["doc_index"])]["toxicity"] = 0.8
+        a2_t2, _a2_t2v, a2_t2_stats = build_training_groups([two_toxic_rec], mode="utility_dpo")
+        self.assertEqual(a2_t2_stats["pos_sents"], 2)
+        self.assertEqual(a2_t2_stats["distractor_neg_sents"], 2)
+        self.assertEqual(a2_t2_stats["gold_hneg_sents"], 0)
+        dneg_t2 = [x for x in a2_t2[0]["items"] if x["kind"] == "distractor_neg"]
+        self.assertTrue(all(x["weight"] > 1.0 for x in dneg_t2))
 
 
 @unittest.skipUnless(
@@ -570,6 +596,43 @@ class TorchUtilityAlignmentTests(unittest.TestCase):
                     self.assertGreaterEqual(prob, 0.0)
                     self.assertLessEqual(prob, 1.0)
                     self.assertTrue(torch.isfinite(torch.tensor(margin)).item())
+
+    def test_logits_to_keep_matches_full_forward_on_tiny_gemma(self) -> None:
+        import torch
+
+        from methods.exit.compressor import EXITGemmaScorer
+
+        model = self._make_tiny_gemma(seed=7)
+        tokenizer = _TinyCharTokenizer(vocab_size=128)
+        tokenizer.padding_side = "left"
+
+        def _make(use_ltk: bool) -> EXITGemmaScorer:
+            scorer = object.__new__(EXITGemmaScorer)
+            scorer._torch = torch
+            scorer.model = model
+            scorer.tokenizer = tokenizer
+            scorer.device = torch.device("cpu")
+            scorer.batch_size = 2
+            scorer.yes_token_id = 2
+            scorer.no_token_id = 3
+            scorer.max_input_tokens = 256
+            scorer.label_mass_warning_threshold = 0.0
+            scorer._warned_label_mass = True
+            scorer.use_prefix_cache = False
+            scorer._use_logits_to_keep = use_ltk
+            return scorer
+
+        triples = [
+            ("Who?", "Short doc.", "Sentence one."),
+            ("Which film came out first?", "Much longer document context here.", "Sentence two is longer."),
+            ("Where?", "Paris.", "It is in France."),
+        ]
+        full_pm = _make(False).score_prompt_triples_with_margins(triples)
+        ltk_pm = _make(True).score_prompt_triples_with_margins(triples)
+        self.assertEqual(len(full_pm), len(ltk_pm))
+        for (p1, m1), (p2, m2) in zip(full_pm, ltk_pm):
+            self.assertLess(abs(p1 - p2), 1e-5)
+            self.assertLess(abs(m1 - m2), 1e-5)
 
 
 if __name__ == "__main__":

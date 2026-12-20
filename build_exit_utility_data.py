@@ -56,12 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip_reader_utility", action="store_true", help="Build A1 SFT groups only (skip Stage 2 Reader)")
 
     parser.add_argument("--threshold", type=_probability, default=0.5)
-    parser.add_argument("--gold_hneg_ratio", type=float, default=0.5)
-    parser.add_argument("--dneg_ratio", type=float, default=1.0)
+    parser.add_argument("--gold_hneg_ratio", type=float, default=0.35)
+    parser.add_argument("--dneg_ratio", type=float, default=0.65)
     parser.add_argument("--max_sents_per_query", type=_positive_int, default=12)
     parser.add_argument("--max_pairs_per_query", type=_positive_int, default=6)
-    parser.add_argument("--alpha_pos", type=float, default=1.5)
-    parser.add_argument("--alpha_neg", type=float, default=2.0)
+    parser.add_argument("--pos_base_weight", type=float, default=1.25)
+    parser.add_argument("--alpha_pos", type=float, default=2.0)
+    parser.add_argument("--alpha_neg", type=float, default=1.5)
     parser.add_argument("--alpha_pair", type=float, default=1.5)
     parser.add_argument("--u_max", type=float, default=2.0)
     parser.add_argument("--toxic_eps", type=float, default=0.02)
@@ -181,6 +182,7 @@ def main(argv=None) -> int:
             dneg_ratio=args.dneg_ratio,
             max_sents_per_query=args.max_sents_per_query,
             max_pairs_per_query=args.max_pairs_per_query,
+            pos_base_weight=args.pos_base_weight,
             alpha_pos=args.alpha_pos,
             alpha_neg=args.alpha_neg,
             alpha_pair=args.alpha_pair,
