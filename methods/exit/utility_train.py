@@ -182,9 +182,11 @@ def load_warmstart_exit_lora(config: UtilityTrainConfig):
         "cache_dir": config.cache_dir,
         "local_files_only": config.local_files_only,
         "torch_dtype": torch_dtype,
+        "low_cpu_mem_usage": True,
     }
-    if config.load_in_4bit:
+    if dev.type == "cuda":
         model_kwargs["device_map"] = {"": config.device}
+    if config.load_in_4bit:
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_compute_dtype=torch.float16 if dtype_name == "float32" else torch_dtype,
@@ -216,7 +218,7 @@ def load_warmstart_exit_lora(config: UtilityTrainConfig):
         cache_dir=config.cache_dir,
         local_files_only=config.local_files_only,
     )
-    if not config.load_in_4bit:
+    if dev.type == "cpu":
         model.to(dev)
 
     # Keep trainable LoRA weights in FP32 for numerically exact AdamW updates.

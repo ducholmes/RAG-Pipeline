@@ -122,9 +122,11 @@ class EXITGemmaScorer:
             "cache_dir": cache_dir,
             "local_files_only": local_files_only,
             "torch_dtype": dtype,
+            "low_cpu_mem_usage": True,
         }
-        if self.load_in_4bit:
+        if not cpu_runtime:
             model_kwargs["device_map"] = {"": device}
+        if self.load_in_4bit:
             model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_compute_dtype=torch.float16,
@@ -143,7 +145,7 @@ class EXITGemmaScorer:
             )
         else:
             self.model = self.base_model
-        if not self.load_in_4bit:
+        if cpu_runtime:
             self.model.to(device)
         self.model.eval()
 

@@ -15,6 +15,7 @@ from methods.exit.utility_data import (
     ReaderAnswerLogProbScorer,
     build_training_groups,
     compute_counterfactual_utilities,
+    load_and_sample_hotpot_train_examples,
     load_hotpot_train_examples,
     normalize_hotpot_example,
     sample_and_split_queries,
@@ -186,6 +187,57 @@ class PurePythonUtilityTests(unittest.TestCase):
         self.assertEqual(len(tr1), 4)
         self.assertEqual(len(va1), 1)
         self.assertTrue(set(e.query_id for e in tr1).isdisjoint(e.query_id for e in va1))
+
+    def test_load_and_sample_hotpot_lazy_hf_indexing(self) -> None:
+        base_hf = {
+            "question": "Which film came out first?",
+            "answer": "Alpha",
+            "context": {
+                "title": ["Alpha", "Beta"],
+                "sentences": [["Alpha 1990."], ["Beta 1995."]],
+            },
+            "supporting_facts": {"title": ["Alpha"], "sent_id": [0]},
+        }
+        rows = [dict(base_hf, id=f"q-{i}") for i in range(20)]
+        # Add one duplicate ID to verify dedup matches sample_and_split_queries.
+        rows.append(dict(base_hf, id="q-3"))
+
+        class _FakeHFDataset:
+            column_names = ["id", "question", "answer", "context", "supporting_facts"]
+
+            def __init__(self, data):
+                self._data = data
+                self.accessed_indices: list[int] = []
+
+            def __getitem__(self, key):
+                if isinstance(key, str):
+                    return [row[key] for row in self._data]
+                self.accessed_indices.append(int(key))
+                return self._data[key]
+
+            def __iter__(self):
+                return iter(self._data)
+
+        fake_ds = _FakeHFDataset(rows)
+        fake_mod = type("FakeDatasets", (), {"load_dataset": lambda *a, **kw: fake_ds})()
+
+        with patch.dict(sys.modules, {"datasets": fake_mod}):
+            tr_lazy, va_lazy = load_and_sample_hotpot_train_examples(
+                num_queries=5, val_ratio=0.2, seed=11
+            )
+
+        # Strictly materialized only the 5 sampled rows, never all 21 rows.
+        self.assertEqual(len(fake_ds.accessed_indices), 5)
+
+        all_ex = [normalize_hotpot_example(r) for r in rows]
+        all_ex = [e for e in all_ex if e is not None]
+        tr_ref, va_ref = sample_and_split_queries(all_ex, num_queries=5, val_ratio=0.2, seed=11)
+        self.assertEqual([e.query_id for e in tr_lazy], [e.query_id for e in tr_ref])
+        self.assertEqual([e.query_id for e in va_lazy], [e.query_id for e in va_ref])
+
+        with self.assertRaises(ValueError):
+            with patch.dict(sys.modules, {"datasets": fake_mod}):
+                load_and_sample_hotpot_train_examples(hf_split="validation", num_queries=5)
 
     def test_counterfactual_utilities_and_group_builder_a1_vs_a2(self) -> None:
         raw_row = {

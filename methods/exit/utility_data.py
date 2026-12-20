@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import gc
 import hashlib
 import json
 import math
@@ -193,6 +194,23 @@ def load_hotpot_train_examples(
     return examples
 
 
+def _split_selected_examples(
+    selected: list[HotpotTrainExample],
+    val_ratio: float,
+) -> tuple[list[HotpotTrainExample], list[HotpotTrainExample]]:
+    if val_ratio == 0.0 or len(selected) < 2:
+        return selected, []
+    val_count = max(1, int(round(len(selected) * val_ratio)))
+    val_count = min(val_count, len(selected) - 1)
+    val_examples = selected[:val_count]
+    train_examples = selected[val_count:]
+    return train_examples, val_examples
+
+
+def _query_rank_key(query_id: str, seed: int) -> tuple[str, str]:
+    return (hashlib.sha256(f"{seed}\0{query_id}".encode("utf-8")).hexdigest(), query_id)
+
+
 def sample_and_split_queries(
     examples: Sequence[HotpotTrainExample],
     *,
@@ -211,19 +229,90 @@ def sample_and_split_queries(
         if ex.query_id not in by_id:
             by_id[ex.query_id] = ex
 
-    def _key(ex: HotpotTrainExample) -> tuple[str, str]:
-        return (hashlib.sha256(f"{seed}\0{ex.query_id}".encode("utf-8")).hexdigest(), ex.query_id)
-
-    ranked = sorted(by_id.values(), key=_key)
+    ranked = sorted(by_id.values(), key=lambda ex: _query_rank_key(ex.query_id, seed))
     selected = ranked[: min(num_queries, len(ranked))]
+    return _split_selected_examples(selected, val_ratio)
 
-    if val_ratio == 0.0 or len(selected) < 2:
-        return selected, []
-    val_count = max(1, int(round(len(selected) * val_ratio)))
-    val_count = min(val_count, len(selected) - 1)
-    val_examples = selected[:val_count]
-    train_examples = selected[val_count:]
-    return train_examples, val_examples
+
+def load_and_sample_hotpot_train_examples(
+    *,
+    input_path: str | Path | None = None,
+    hf_dataset: str = "hotpotqa/hotpot_qa",
+    hf_config: str = "distractor",
+    hf_split: str = "train",
+    num_queries: int = 1000,
+    val_ratio: float = 0.1,
+    seed: int = 42,
+    cache_dir: str | None = None,
+    allow_non_train_split: bool = False,
+) -> tuple[list[HotpotTrainExample], list[HotpotTrainExample]]:
+    """Load and deterministically sample HotpotQA without materializing all 90K rows in RAM."""
+    if num_queries < 1:
+        raise ValueError("num_queries must be >= 1")
+    if not 0.0 <= val_ratio < 1.0:
+        raise ValueError("val_ratio must be in [0, 1)")
+
+    if input_path is not None:
+        examples = load_hotpot_train_examples(input_path=input_path)
+        return sample_and_split_queries(
+            examples,
+            num_queries=num_queries,
+            val_ratio=val_ratio,
+            seed=seed,
+        )
+
+    if hf_split != "train" and not allow_non_train_split:
+        raise ValueError(
+            f"Refusing to load non-train split {hf_split!r} for utility training to prevent dev leakage. "
+            "Pass allow_non_train_split=True only for controlled debugging."
+        )
+    from datasets import load_dataset
+
+    ds = load_dataset(hf_dataset, hf_config, split=hf_split, cache_dir=cache_dir)
+    col_names = set(getattr(ds, "column_names", None) or ())
+    id_col = "id" if "id" in col_names else ("_id" if "_id" in col_names else None)
+
+    if id_col is None:
+        examples = []
+        for row in ds:
+            normalized = normalize_hotpot_example(row)
+            if normalized is not None:
+                examples.append(normalized)
+        del ds
+        gc.collect()
+        return sample_and_split_queries(
+            examples,
+            num_queries=num_queries,
+            val_ratio=val_ratio,
+            seed=seed,
+        )
+
+    # Read only the lightweight ID column so we normalize strictly the sampled rows.
+    raw_ids = ds[id_col]
+    ranked: list[tuple[str, str, int]] = []
+    seen_ids: set[str] = set()
+    for idx, raw_id in enumerate(raw_ids):
+        if raw_id is None:
+            continue
+        qid = str(raw_id).strip()
+        if not qid or qid in seen_ids:
+            continue
+        seen_ids.add(qid)
+        digest, _ = _query_rank_key(qid, seed)
+        ranked.append((digest, qid, idx))
+    ranked.sort()
+
+    selected: list[HotpotTrainExample] = []
+    for _digest, _qid, idx in ranked:
+        normalized = normalize_hotpot_example(ds[idx])
+        if normalized is not None:
+            selected.append(normalized)
+            if len(selected) >= num_queries:
+                break
+
+    del ds, raw_ids, ranked, seen_ids
+    gc.collect()
+    return _split_selected_examples(selected, val_ratio)
 
 
 def load_jsonl_records(path: str | Path) -> list[dict[str, Any]]:
@@ -396,10 +485,17 @@ class ReaderAnswerLogProbScorer:
         ]
         self.max_context_length = min(limits) if limits else 8192
 
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name_or_path, config=config, torch_dtype=torch_dtype, **source
-        )
-        self.model.to(self.device)
+        model_kwargs: dict[str, Any] = {
+            "config": config,
+            "torch_dtype": torch_dtype,
+            "low_cpu_mem_usage": True,
+            **source,
+        }
+        if self.device.type == "cuda":
+            model_kwargs["device_map"] = {"": str(self.device)}
+        self.model = AutoModelForCausalLM.from_pretrained(model_name_or_path, **model_kwargs)
+        if self.device.type == "cpu":
+            self.model.to(self.device)
         self.model.eval()
         self.pad_token_id = _resolve_pad_token_id(self.model, self.tokenizer)
         if getattr(self.tokenizer, "pad_token_id", None) is None:

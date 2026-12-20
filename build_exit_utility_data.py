@@ -93,8 +93,7 @@ def main(argv=None) -> int:
             ReaderAnswerLogProbScorer,
             build_training_groups,
             compute_counterfactual_utilities,
-            load_hotpot_train_examples,
-            sample_and_split_queries,
+            load_and_sample_hotpot_train_examples,
             score_examples_with_reference_exit,
             write_jsonl,
         )
@@ -102,20 +101,17 @@ def main(argv=None) -> int:
         out_dir = Path(args.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        print(f"Loading HotpotQA examples (split={args.hf_split})...", flush=True)
-        examples = load_hotpot_train_examples(
+        print(f"Loading & sampling HotpotQA examples (split={args.hf_split})...", flush=True)
+        train_ex, val_ex = load_and_sample_hotpot_train_examples(
             input_path=args.input_json,
             hf_dataset=args.hf_dataset,
             hf_config=args.hf_config,
             hf_split=args.hf_split,
-            cache_dir=args.cache_dir,
-            allow_non_train_split=args.allow_non_train_split,
-        )
-        train_ex, val_ex = sample_and_split_queries(
-            examples,
             num_queries=args.num_queries,
             val_ratio=args.val_ratio,
             seed=args.seed,
+            cache_dir=args.cache_dir,
+            allow_non_train_split=args.allow_non_train_split,
         )
         print(
             f"Sampled {len(train_ex)} train + {len(val_ex)} val queries (total={len(train_ex) + len(val_ex)})",
@@ -144,7 +140,7 @@ def main(argv=None) -> int:
             output_path=ref_scores_path,
             resume=args.resume,
         )
-        del scorer
+        del scorer, train_ex, val_ex
         _cleanup_cuda()
         print(f"Stage 1 complete: wrote {len(ref_records)} records to {ref_scores_path}", flush=True)
 
