@@ -174,6 +174,66 @@ class EXITCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             EXITVariantConfig(min_docs=-1)
 
+    def test_stage1_dedup_scoped_by_title_and_skips_empty_chunks(self) -> None:
+        docs = [
+            Document("d0", "18th Awards", "It was hosted by John Waters.   Extra fact.", 5.0),
+            Document("d1", "18th awards", "It was hosted by John Waters.", 4.0),
+            Document("d2", "20th Awards", "It was hosted by John Waters.", 3.0),
+            Document("d3", "", "Untitled note.", 2.0),
+            Document("d4", "", "Untitled note.", 1.0),
+        ]
+        candidates = prepare_candidates(docs, _simple_split)
+        scores = [0.60, 0.70, 0.90, 0.85, 0.80, 0.75]
+
+        # deduplicate_sentences=True, group_by_title=False:
+        # - d1 duplicate under same case-insensitive title is dropped -> d1 omitted (no dangling title)
+        # - d2 identical sentence under DIFFERENT title is PRESERVED
+        # - d4 duplicate untitled sentence is dropped
+        cfg_dedup = resolve_variant_config("exit_dedup", include_title=True)
+        ctx, _, order = assemble_context(candidates, scores, cfg_dedup)
+        self.assertEqual(order, [0, 2, 3])
+        self.assertEqual(
+            ctx,
+            "18th Awards\nIt was hosted by John Waters. Extra fact.\n\n"
+            "20th Awards\nIt was hosted by John Waters.\n\n"
+            "Untitled note.",
+        )
+
+    def test_stage1_group_by_title_max_score_before_dedup_and_untitled_separate(self) -> None:
+        docs = [
+            Document("d0", "Alpha", "First shared. Alpha detail one.", 5.0),
+            Document("d1", "Beta", "Beta main fact.", 4.0),
+            Document("d2", "alpha", "First shared. Alpha detail two.", 3.0),
+            Document("d3", "", "Untitled A.", 2.0),
+            Document("d4", "", "Untitled B.", 1.0),
+        ]
+        candidates = prepare_candidates(docs, _simple_split)
+        # d0 has max 0.60, d2 (same title "alpha") has 0.95 on the DUPLICATE sentence "First shared."
+        # and 0.55 on "Alpha detail two." -> group max_score MUST be 0.95 (computed BEFORE dedup),
+        # so Alpha group ranks BEFORE Beta (0.80), preserving (doc_idx, sent_idx) order inside Alpha.
+        scores = [0.60, 0.58, 0.80, 0.95, 0.55, 0.70, 0.65]
+
+        ctx, _, order = assemble_context(candidates, scores, VARIANT_PRESETS["exit_stage1"])
+        self.assertEqual(order, [0, 1, 3, 4])
+        self.assertEqual(
+            ctx,
+            "Alpha\nFirst shared. Alpha detail one. Alpha detail two.\n\n"
+            "Beta\nBeta main fact.\n\n"
+            "Untitled A.\n\n"
+            "Untitled B.",
+        )
+
+        # Without reranking: exit_title_dedup keeps rep_doc_idx order [0, 1, 3, 4]
+        ctx_no_rr, _, order_no_rr = assemble_context(candidates, scores, VARIANT_PRESETS["exit_title_dedup"])
+        self.assertEqual(order_no_rr, [0, 1, 3, 4])
+        self.assertEqual(ctx_no_rr, ctx)
+
+        # Now flip Beta to 0.98 -> Beta ranks first under exit_stage1, Alpha stays first under exit_title_dedup
+        scores_beta_top = [0.60, 0.58, 0.98, 0.95, 0.55, 0.70, 0.65]
+        ctx_rr, _, order_rr = assemble_context(candidates, scores_beta_top, VARIANT_PRESETS["exit_stage1"])
+        self.assertEqual(order_rr, [1, 0, 3, 4])
+        self.assertTrue(ctx_rr.startswith("Beta\nBeta main fact.\n\nAlpha\nFirst shared."))
+
 
 class EXITMethodAndCLITests(unittest.TestCase):
     def setUp(self) -> None:
@@ -366,6 +426,42 @@ class EXITMethodAndCLITests(unittest.TestCase):
         manifest = json.loads((out_cached / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["pipeline"]["method"]["name"], "exit_full_t45")
         self.assertEqual(manifest["pipeline"]["method"]["config"]["variant"]["threshold"], 0.45)
+
+        # 2b) Stage 1 preset & explicit CLI overrides (--no-group_by_title)
+        out_stage1 = self.root / "out_stage1"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(reader_package.__dict__, {"TransformersReader": FakeReader}),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            code = run_exit.main(
+                [
+                    "--input",
+                    str(imported),
+                    "--output_dir",
+                    str(out_stage1),
+                    "--reader_model",
+                    "fixture",
+                    "--top_k",
+                    "3",
+                    "--variant",
+                    "exit_stage1",
+                    "--no-group_by_title",
+                    "--scores_cache",
+                    str(saved_scores),
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        s1_summary = json.loads(stdout.getvalue())
+        self.assertEqual(s1_summary["method"]["name"], "exit_stage1")
+        s1_variant = s1_summary["method"]["config"]["variant"]
+        self.assertTrue(s1_variant["include_title"])
+        self.assertTrue(s1_variant["deduplicate_sentences"])
+        self.assertTrue(s1_variant["rerank_by_max_score"])
+        self.assertFalse(s1_variant["group_by_title"])
+        s1_manifest = json.loads((out_stage1 / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(s1_manifest["pipeline"]["method"]["config"]["variant"], s1_variant)
 
         # 3) CLI validation guards
         stderr = io.StringIO()

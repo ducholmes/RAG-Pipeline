@@ -47,6 +47,8 @@ class EXITVariantConfig:
     min_docs: int = 0
     soft_threshold: float = 0.25
     min_sentences_fallback: int = 0
+    deduplicate_sentences: bool = False
+    group_by_title: bool = False
 
     def __post_init__(self) -> None:
         _validate_probability(self.threshold, "threshold")
@@ -99,6 +101,23 @@ VARIANT_PRESETS: dict[str, EXITVariantConfig] = {
         min_docs=2,
         soft_threshold=0.25,
     ),
+    "exit_dedup": EXITVariantConfig(
+        threshold=0.5,
+        deduplicate_sentences=True,
+    ),
+    "exit_title_dedup": EXITVariantConfig(
+        threshold=0.5,
+        include_title=True,
+        deduplicate_sentences=True,
+        group_by_title=True,
+    ),
+    "exit_stage1": EXITVariantConfig(
+        threshold=0.5,
+        include_title=True,
+        deduplicate_sentences=True,
+        group_by_title=True,
+        rerank_by_max_score=True,
+    ),
 }
 
 
@@ -111,6 +130,8 @@ def resolve_variant_config(
     min_docs: int | None = None,
     soft_threshold: float | None = None,
     min_sentences_fallback: int | None = None,
+    deduplicate_sentences: bool | None = None,
+    group_by_title: bool | None = None,
 ) -> EXITVariantConfig:
     """Start from a named preset and apply any explicit CLI overrides."""
     if variant not in VARIANT_PRESETS:
@@ -125,6 +146,10 @@ def resolve_variant_config(
         min_sentences_fallback=(
             base.min_sentences_fallback if min_sentences_fallback is None else int(min_sentences_fallback)
         ),
+        deduplicate_sentences=(
+            base.deduplicate_sentences if deduplicate_sentences is None else bool(deduplicate_sentences)
+        ),
+        group_by_title=base.group_by_title if group_by_title is None else bool(group_by_title),
     )
 
 
@@ -220,6 +245,10 @@ def select_sentences(
     return tuple(selected)
 
 
+def _normalize_sentence_key(sentence: str) -> str:
+    return " ".join(sentence.split())
+
+
 def assemble_context(
     candidates: Sequence[SentenceCandidate],
     scores: Sequence[float],
@@ -227,28 +256,68 @@ def assemble_context(
 ) -> tuple[str, tuple[bool, ...], list[int]]:
     """Select sentences and reassemble the reader context per ablation config."""
     selections = select_sentences(candidates, scores, config)
-    by_doc: dict[int, list[tuple[str, float]]] = {}
-    doc_titles: dict[int, str] = {}
-
-    for candidate, score, is_selected in zip(candidates, scores, selections):
-        if is_selected:
-            by_doc.setdefault(candidate.document_index, []).append(
-                (candidate.sentence, float(score))
-            )
-            doc_titles.setdefault(candidate.document_index, candidate.title)
-
-    if config.rerank_by_max_score:
-        doc_order = sorted(
-            by_doc,
-            key=lambda doc_idx: (-max(score for _, score in by_doc[doc_idx]), doc_idx),
+    selected_items = [
+        (
+            candidate.document_index,
+            candidate.sentence_index,
+            candidate.sentence,
+            float(score),
+            (candidate.title or "").strip(),
         )
-    else:
-        doc_order = sorted(by_doc)
+        for candidate, score, is_selected in zip(candidates, scores, selections)
+        if is_selected
+    ]
+    selected_items.sort(key=lambda item: (item[0], item[1]))
 
+    groups: dict[tuple[str, str | int], dict] = {}
+    for doc_idx, _sent_idx, sentence, score, title in selected_items:
+        if config.group_by_title:
+            if title:
+                group_key: tuple[str, str | int] = ("title", title.casefold())
+            else:
+                group_key = ("untitled", doc_idx)
+        else:
+            group_key = ("doc", doc_idx)
+
+        group = groups.get(group_key)
+        if group is None:
+            groups[group_key] = {
+                "rep_doc_idx": doc_idx,
+                "title": title,
+                "max_score": score,
+                "sentences": [sentence],
+            }
+        else:
+            if doc_idx < group["rep_doc_idx"]:
+                group["rep_doc_idx"] = doc_idx
+            if score > group["max_score"]:
+                group["max_score"] = score
+            group["sentences"].append(sentence)
+
+    ordered_groups = list(groups.values())
+    if config.rerank_by_max_score:
+        ordered_groups.sort(key=lambda g: (-g["max_score"], g["rep_doc_idx"]))
+    else:
+        ordered_groups.sort(key=lambda g: g["rep_doc_idx"])
+
+    seen_sentences: set[tuple[str | None, str]] = set()
     blocks: list[str] = []
-    for doc_idx in doc_order:
-        body = " ".join(sentence for sentence, _ in by_doc[doc_idx])
-        title = doc_titles.get(doc_idx, "")
-        blocks.append(f"{title}\n{body}" if config.include_title and title else body)
+    doc_order: list[int] = []
+    for group in ordered_groups:
+        group_title = group["title"]
+        title_scope = group_title.casefold() if group_title else None
+        kept_sentences: list[str] = []
+        for sentence in group["sentences"]:
+            if config.deduplicate_sentences:
+                dedup_key = (title_scope, _normalize_sentence_key(sentence))
+                if dedup_key in seen_sentences:
+                    continue
+                seen_sentences.add(dedup_key)
+            kept_sentences.append(sentence)
+        if not kept_sentences:
+            continue
+        body = " ".join(kept_sentences)
+        blocks.append(f"{group_title}\n{body}" if config.include_title and group_title else body)
+        doc_order.append(group["rep_doc_idx"])
 
     return "\n\n".join(blocks), selections, doc_order

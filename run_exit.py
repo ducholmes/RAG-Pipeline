@@ -61,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--variant",
         choices=tuple(VARIANT_PRESETS),
         default="exit",
-        help="Named EXIT preset (exit, exit_title, exit_rerank, exit_title_rerank, exit_adaptive, exit_full)",
+        help=f"Named EXIT preset ({', '.join(VARIANT_PRESETS)})",
     )
     parser.add_argument(
         "--method_name",
@@ -94,6 +94,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--min_sentences_fallback",
         type=_nonnegative_int,
         help="Override anti-empty fallback sentence count when zero sentences pass thresholding",
+    )
+    parser.add_argument(
+        "--deduplicate_sentences",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override exact same-title cross-chunk sentence deduplication",
+    )
+    parser.add_argument(
+        "--group_by_title",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override grouping selected chunks sharing the same non-empty title into one block",
     )
 
     # Live EXIT Gemma-2B scorer controls
@@ -172,6 +184,8 @@ def main(argv=None) -> int:
             min_docs=args.min_docs,
             soft_threshold=args.soft_threshold,
             min_sentences_fallback=args.min_sentences_fallback,
+            deduplicate_sentences=args.deduplicate_sentences,
+            group_by_title=args.group_by_title,
         )
         if not args.resume:
             new_directory(args.output_dir)
