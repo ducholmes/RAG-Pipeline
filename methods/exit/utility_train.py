@@ -15,7 +15,11 @@ import random
 from typing import Any, Mapping, Sequence
 import warnings
 
-from .compressor import _supports_logits_to_keep
+from .compressor import (
+    _left_pad_position_ids,
+    _supports_forward_arg,
+    _supports_logits_to_keep,
+)
 from .core import build_compression_prompt
 from .utility_data import load_jsonl_records
 
@@ -184,6 +188,8 @@ def load_warmstart_exit_lora(config: UtilityTrainConfig):
         "local_files_only": config.local_files_only,
         "torch_dtype": torch_dtype,
         "low_cpu_mem_usage": True,
+        # Avoid SDPA 4D padded attention_mask corruption observed on transformers 5.20.2.
+        "attn_implementation": "eager",
     }
     if dev.type == "cuda":
         model_kwargs["device_map"] = {"": config.device}
@@ -340,21 +346,20 @@ def evaluate_groups(
     sent_count = 0
 
     use_ltk = _supports_logits_to_keep(model)
+    use_pos = _supports_forward_arg(model, "position_ids")
     with torch.inference_mode():
         for group in tokenized_groups:
             input_ids, attention_mask = _collate_left_padded(group["input_id_lists"], pad_token_id, dev)
             labels = torch.tensor(group["labels"], dtype=torch.long, device=dev)
             ref_margins = torch.tensor(group["ref_margins"], dtype=torch.float32, device=dev)
             weights = torch.tensor(group["weights"], dtype=torch.float32, device=dev)
+            fwd_kwargs: dict[str, Any] = {"input_ids": input_ids, "attention_mask": attention_mask}
+            if use_pos:
+                fwd_kwargs["position_ids"] = _left_pad_position_ids(attention_mask)
+            if use_ltk:
+                fwd_kwargs["logits_to_keep"] = 1
             with autocast():
-                if use_ltk:
-                    last_logits = model(
-                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=1
-                    ).logits[:, -1, :]
-                else:
-                    last_logits = model(
-                        input_ids=input_ids, attention_mask=attention_mask
-                    ).logits[:, -1, :]
+                last_logits = model(**fwd_kwargs).logits[:, -1, :]
 
             _, m = compute_group_loss(
                 last_logits,
@@ -531,6 +536,7 @@ def train_utility_adapter(config: UtilityTrainConfig) -> dict[str, Any]:
         tokenizer.save_pretrained(str(best_adapter_dir))
 
     use_ltk = _supports_logits_to_keep(model)
+    use_pos = _supports_forward_arg(model, "position_ids")
     model.train()
     for step in range(total_steps):
         lr_scale = _lr_multiplier(step, total_steps, warmup_steps)
@@ -555,16 +561,14 @@ def train_utility_adapter(config: UtilityTrainConfig) -> dict[str, Any]:
             labels = torch.tensor(group["labels"], dtype=torch.long, device=dev)
             ref_margins = torch.tensor(group["ref_margins"], dtype=torch.float32, device=dev)
             weights = torch.tensor(group["weights"], dtype=torch.float32, device=dev)
+            fwd_kwargs: dict[str, Any] = {"input_ids": input_ids, "attention_mask": attention_mask}
+            if use_pos:
+                fwd_kwargs["position_ids"] = _left_pad_position_ids(attention_mask)
+            if use_ltk:
+                fwd_kwargs["logits_to_keep"] = 1
 
             with autocast():
-                if use_ltk:
-                    last_logits = model(
-                        input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=1
-                    ).logits[:, -1, :]
-                else:
-                    last_logits = model(
-                        input_ids=input_ids, attention_mask=attention_mask
-                    ).logits[:, -1, :]
+                last_logits = model(**fwd_kwargs).logits[:, -1, :]
                 loss, m = compute_group_loss(
                     last_logits,
                     labels,

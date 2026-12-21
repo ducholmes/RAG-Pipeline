@@ -597,17 +597,15 @@ class ReaderAnswerLogProbScorer:
             max_len = max(len(s) for s in seqs)
 
             input_ids = torch.full((len(seqs), max_len), self.pad_token_id, dtype=torch.long)
-            attention_mask = torch.zeros((len(seqs), max_len), dtype=torch.long)
             for row, seq in enumerate(seqs):
-                seq_len = len(seq)
-                input_ids[row, :seq_len] = torch.tensor(seq, dtype=torch.long)
-                attention_mask[row, :seq_len] = 1
+                input_ids[row, : len(seq)] = torch.tensor(seq, dtype=torch.long)
 
             input_ids = input_ids.to(self.device, non_blocking=True)
-            attention_mask = attention_mask.to(self.device, non_blocking=True)
 
+            # Right-padded causal LM with attention_mask=None is exact for positions
+            # 0..L_p+L_a-1 (causal mask blocks right-side pads) and bypasses SDPA 4D mask bugs.
             with torch.inference_mode(), autocast():
-                logits = self.model(input_ids=input_ids, attention_mask=attention_mask).logits
+                logits = self.model(input_ids=input_ids).logits
 
             for row, (orig_idx, p_len, a_len) in enumerate(zip(batch_indices, prompt_lens, answer_lens)):
                 pred_logits = logits[row, p_len - 1 : p_len + a_len - 1, :].float()

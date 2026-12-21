@@ -634,6 +634,41 @@ class TorchUtilityAlignmentTests(unittest.TestCase):
             self.assertLess(abs(p1 - p2), 1e-5)
             self.assertLess(abs(m1 - m2), 1e-5)
 
+    def test_batched_left_padding_matches_bs1_with_eager_and_position_ids(self) -> None:
+        from methods.exit.compressor import EXITGemmaScorer
+
+        base_dir = self.root / "eager_tiny_base"
+        base_model = self._make_tiny_gemma(seed=13)
+        base_model.save_pretrained(str(base_dir))
+
+        fake_tok_loader = lambda *args, **kwargs: _TinyCharTokenizer(vocab_size=128)
+        with patch("transformers.AutoTokenizer.from_pretrained", side_effect=fake_tok_loader):
+            scorer = EXITGemmaScorer(
+                base_model=str(base_dir),
+                adapter=None,
+                device="cpu",
+                load_in_4bit=False,
+                batch_size=4,
+                local_files_only=True,
+                label_mass_warning_threshold=0.0,
+            )
+
+        self.assertEqual(getattr(scorer.model.config, "_attn_implementation", None), "eager")
+        triples = [
+            ("Q?", "A.", "Short."),
+            ("Film 1999?", "Longer context paragraph with extra words.", "It won awards."),
+            ("Where?", "Paris.", "France."),
+            ("Who?", "Bob and Alice worked together.", "Bob led."),
+        ]
+        scorer.batch_size = 1
+        pm_bs1 = scorer.score_prompt_triples_with_margins(triples)
+        scorer.batch_size = 4
+        pm_bs4 = scorer.score_prompt_triples_with_margins(triples)
+        self.assertEqual(len(pm_bs1), len(pm_bs4))
+        for (p1, m1), (p2, m2) in zip(pm_bs1, pm_bs4):
+            self.assertLess(abs(p1 - p2), 1e-4)
+            self.assertLess(abs(m1 - m2), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

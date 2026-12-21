@@ -26,15 +26,26 @@ from .core import (
 )
 
 
-def _supports_logits_to_keep(model) -> bool:
-    """Return True when the underlying causal LM forward accepts ``logits_to_keep``."""
+def _supports_forward_arg(model, arg_name: str) -> bool:
+    """Return True when the underlying causal LM forward accepts ``arg_name``."""
     get_base = getattr(model, "get_base_model", None)
     target = get_base() if callable(get_base) else model
     try:
         params = inspect.signature(target.forward).parameters
     except (TypeError, ValueError):
         return False
-    return "logits_to_keep" in params
+    return arg_name in params
+
+
+def _supports_logits_to_keep(model) -> bool:
+    """Return True when the underlying causal LM forward accepts ``logits_to_keep``."""
+    return _supports_forward_arg(model, "logits_to_keep")
+
+
+def _left_pad_position_ids(attention_mask):
+    """Build explicit causal position IDs matching left-padded ``attention_mask``."""
+    pos = attention_mask.long().cumsum(-1) - 1
+    return pos.masked_fill(attention_mask == 0, 1)
 
 
 def make_spacy_splitter(mode: str = "sentencizer") -> Callable[[str], Iterable[str]]:
@@ -137,6 +148,8 @@ class EXITGemmaScorer:
             "local_files_only": local_files_only,
             "torch_dtype": dtype,
             "low_cpu_mem_usage": True,
+            # Avoid SDPA 4D padded attention_mask corruption observed on transformers 5.20.2.
+            "attn_implementation": "eager",
         }
         if not cpu_runtime:
             model_kwargs["device_map"] = {"": device}
@@ -165,6 +178,7 @@ class EXITGemmaScorer:
 
         self.device = next(self.model.parameters()).device
         self._use_logits_to_keep = _supports_logits_to_keep(self.model)
+        self._use_position_ids = _supports_forward_arg(self.model, "position_ids")
         self.yes_token_id = self._single_token_id("Yes")
         self.no_token_id = self._single_token_id("No")
         model_limit = self._resolve_model_limit()
@@ -208,6 +222,7 @@ class EXITGemmaScorer:
             "batch_size": self.batch_size,
             "device": str(self.device),
             "use_prefix_cache": self.use_prefix_cache,
+            "attn_implementation": "eager",
         }
 
     def _logits_to_probs_and_margins(self, last_logits) -> list[tuple[float, float]]:
@@ -263,10 +278,12 @@ class EXITGemmaScorer:
                 )
             inputs = {k: v.to(self.device, non_blocking=True) for k, v in inputs.items()}
             with torch.inference_mode(), autocast():
+                fwd_kwargs = dict(inputs)
+                if getattr(self, "_use_position_ids", False) and "attention_mask" in inputs:
+                    fwd_kwargs["position_ids"] = _left_pad_position_ids(inputs["attention_mask"])
                 if getattr(self, "_use_logits_to_keep", False):
-                    logits = self.model(**inputs, logits_to_keep=1).logits[:, -1, :]
-                else:
-                    logits = self.model(**inputs).logits[:, -1, :]
+                    fwd_kwargs["logits_to_keep"] = 1
+                logits = self.model(**fwd_kwargs).logits[:, -1, :]
                 results.extend(self._logits_to_probs_and_margins(logits))
         return results
 
