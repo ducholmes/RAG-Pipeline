@@ -7,6 +7,8 @@ import copy
 import inspect
 import json
 from pathlib import Path
+import sys
+import time
 from typing import Callable, Iterable, Sequence
 import warnings
 
@@ -457,6 +459,7 @@ class EXITMethod:
         sentence_splitter: Callable[[str], Iterable[str]] | None = None,
         splitter_name: str = "sentencizer",
         save_scores_path: str | Path | None = None,
+        progress_every: int = 250,
     ) -> None:
         self.scorer = scorer
         self.config = config
@@ -464,6 +467,9 @@ class EXITMethod:
         self.sentence_splitter = sentence_splitter or make_spacy_splitter(splitter_name)
         self.save_scores_path = Path(save_scores_path) if save_scores_path is not None else None
         self._saved_keys = _load_saved_keys(self.save_scores_path)
+        self._progress_every = int(progress_every)
+        self._processed_count = 0
+        self._started_at: float | None = None
 
     @property
     def method_config(self) -> dict:
@@ -475,12 +481,22 @@ class EXITMethod:
         }
 
     def __call__(self, question: str, documents: list[Document]) -> str:
+        if self._started_at is None:
+            self._started_at = time.perf_counter()
         query = question.strip()
         candidates = prepare_candidates(documents, self.sentence_splitter)
         stage1_scores = self.scorer.score_candidates(query, candidates)
         scores, _ = apply_bridge_rescoring(query, candidates, stage1_scores, self.scorer, self.config)
         _append_score_row(self.save_scores_path, self._saved_keys, query, documents, candidates, scores)
         context, _, _ = assemble_context(candidates, scores, self.config)
+        self._processed_count += 1
+        if self._progress_every > 0 and self._processed_count % self._progress_every == 0:
+            elapsed_m = (time.perf_counter() - self._started_at) / 60.0
+            print(
+                f"[EXIT] processed {self._processed_count} questions | elapsed {elapsed_m:.1f}m",
+                file=sys.stderr,
+                flush=True,
+            )
         return context
 
 

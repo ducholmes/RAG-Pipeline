@@ -14,6 +14,7 @@ import json
 import math
 from numbers import Integral
 from pathlib import Path
+import time
 from typing import Any, Mapping, Sequence
 import warnings
 
@@ -334,6 +335,31 @@ def _append_jsonl(path: Path, row: Mapping[str, Any]) -> None:
         stream.flush()
 
 
+def _log_stage_progress(
+    stage_label: str,
+    done: int,
+    total: int,
+    processed_new: int,
+    started_at: float,
+    progress_every: int,
+) -> None:
+    if progress_every <= 0 or total < progress_every:
+        return
+    if done % progress_every != 0 and done != total:
+        return
+    elapsed_s = time.perf_counter() - started_at
+    elapsed_m = elapsed_s / 60.0
+    if processed_new > 0:
+        eta_m = ((elapsed_s / processed_new) * (total - done)) / 60.0
+    else:
+        eta_m = 0.0
+    pct = 100.0 * done / total if total else 100.0
+    print(
+        f"[{stage_label}] {done}/{total} ({pct:.1f}%) | elapsed {elapsed_m:.1f}m | ETA {eta_m:.1f}m",
+        flush=True,
+    )
+
+
 def score_examples_with_reference_exit(
     train_examples: Sequence[HotpotTrainExample],
     val_examples: Sequence[HotpotTrainExample],
@@ -341,6 +367,7 @@ def score_examples_with_reference_exit(
     *,
     output_path: str | Path | None = None,
     resume: bool = False,
+    progress_every: int = 200,
 ) -> list[dict[str, Any]]:
     """Run frozen EXIT scorer over every sentence of train/val HotpotQA queries."""
     out_path = Path(output_path) if output_path is not None else None
@@ -355,10 +382,16 @@ def score_examples_with_reference_exit(
         ("train", ex) for ex in train_examples
     ] + [("val", ex) for ex in val_examples]
 
+    total = len(all_tagged)
+    started_at = time.perf_counter()
+    done = 0
+    processed_new = 0
     records: list[dict[str, Any]] = []
     for split_name, ex in all_tagged:
         if ex.query_id in existing_by_id:
             records.append(existing_by_id[ex.query_id])
+            done += 1
+            _log_stage_progress("Stage 1", done, total, processed_new, started_at, progress_every)
             continue
 
         sf_set = set(ex.supporting_facts)
@@ -404,6 +437,9 @@ def score_examples_with_reference_exit(
         if out_path is not None:
             _append_jsonl(out_path, record)
         records.append(record)
+        done += 1
+        processed_new += 1
+        _log_stage_progress("Stage 1", done, total, processed_new, started_at, progress_every)
     return records
 
 
@@ -617,6 +653,7 @@ def compute_counterfactual_utilities(
     output_path: str | Path | None = None,
     resume: bool = False,
     threshold: float = 0.5,
+    progress_every: int = 200,
 ) -> list[dict[str, Any]]:
     """Compute Leave-One-Doc-Out toxicity/essentiality and Add-Gold gain via Reader log-prob."""
     out_path = Path(output_path) if output_path is not None else None
@@ -635,11 +672,17 @@ def compute_counterfactual_utilities(
     else:
         cfg = base_cfg
 
+    total = len(ref_records)
+    started_at = time.perf_counter()
+    done = 0
+    processed_new = 0
     annotated: list[dict[str, Any]] = []
     for record in ref_records:
         qid = str(record["query_id"])
         if qid in existing_by_id:
             annotated.append(existing_by_id[qid])
+            done += 1
+            _log_stage_progress("Stage 2", done, total, processed_new, started_at, progress_every)
             continue
 
         question = str(record["question"])
@@ -722,6 +765,9 @@ def compute_counterfactual_utilities(
         if out_path is not None:
             _append_jsonl(out_path, new_row)
         annotated.append(new_row)
+        done += 1
+        processed_new += 1
+        _log_stage_progress("Stage 2", done, total, processed_new, started_at, progress_every)
     return annotated
 
 
