@@ -6,8 +6,12 @@
 
 """DenseEncoderModel with the query/corpus API used by the EXIT utilities."""
 
+import builtins
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cache
+from importlib.util import find_spec, module_from_spec
 from itertools import islice
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -41,6 +45,28 @@ def _gather_embeddings(embeddings):
     return torch.cat([value[:count] for value, count in zip(gathered, counts)], dim=0)
 
 
+@cache
+def _load_utils_encoder():
+    spec = find_spec("utils.src.beir_utils")
+    if spec is None or spec.loader is None:
+        raise ImportError("The bundled EXIT encoder could not be found")
+    module = module_from_spec(spec)
+    legacy_src = SimpleNamespace(
+        normalize_text=text_normalization,
+        dist_utils=SimpleNamespace(varsize_gather_nograd=_gather_embeddings),
+    )
+
+    def import_dependency(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 0 and name in ("src", "src.dist_utils"):
+            return legacy_src
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    # Resolve the EXIT imports inside its module without registering a top-level src.
+    module.__dict__["__builtins__"] = dict(vars(builtins), __import__=import_dependency)
+    spec.loader.exec_module(module)
+    return module.DenseEncoderModel
+
+
 def _model_metadata(model):
     parameter = next(model.parameters())
     metadata = dict(getattr(model, "_rag_pipeline_metadata", {}))
@@ -61,7 +87,8 @@ class DenseEncoderModel:
 
     Models must follow Contriever's pooled output / normalize keyword contract.
     Distributed calls split identical inputs by rank and gather in input order.
-    Outputs are CPU NumPy float32; no BEIR runtime is required.
+    Outputs are CPU NumPy float32. CUDA without a process group uses the
+    encoder from the EXIT utilities.
     """
 
     def __init__(
@@ -131,6 +158,9 @@ class DenseEncoderModel:
         return text
 
     def _encode(self, texts, model, normalize):
+        device = _model_device(model)
+        if device.type == "cuda" and not (dist.is_available() and dist.is_initialized()):
+            return self._encode_with_utils(texts, model, normalize, device)
         with torch.no_grad():
             encoded = self.tokenizer.batch_encode_plus(
                 texts,
@@ -140,13 +170,42 @@ class DenseEncoderModel:
                 add_special_tokens=self.add_special_tokens,
                 return_tensors="pt",
             )
-            encoded = {key: value.to(_model_device(model)) for key, value in encoded.items()}
+            encoded = {key: value.to(device) for key, value in encoded.items()}
             embeddings = model(**encoded, normalize=normalize)
-            if tuple(embeddings.shape) != (len(texts), self.dimension):
-                raise ValueError("encoder returned an unexpected embedding shape")
-            if not torch.isfinite(embeddings).all():
-                raise ValueError("encoder returned non-finite embeddings")
+            self._validate_embeddings(embeddings, len(texts))
             return embeddings.detach().cpu()
+
+    def _encode_with_utils(self, texts, model, normalize, device):
+        try:
+            utils_encoder = _load_utils_encoder()
+        except ModuleNotFoundError as error:
+            if error.name != "beir":
+                raise
+            raise ImportError(
+                'The CUDA encoder requires the retrieval extra: pip install -e ".[retrieval]"'
+            ) from error
+
+        def forward(**inputs):
+            embeddings = model(**inputs)
+            self._validate_embeddings(embeddings, len(texts))
+            return embeddings.detach().to(dtype=torch.float32)
+
+        # Passage inputs already have their title and text joined and preprocessed.
+        encoder = utils_encoder(
+            forward,
+            tokenizer=self.tokenizer,
+            max_length=self.max_length,
+            add_special_tokens=self.add_special_tokens,
+            norm_query=normalize,
+        )
+        with torch.cuda.device(device):
+            return torch.from_numpy(encoder.encode_queries(texts, batch_size=len(texts)))
+
+    def _validate_embeddings(self, embeddings, batch_size):
+        if tuple(embeddings.shape) != (batch_size, self.dimension):
+            raise ValueError("encoder returned an unexpected embedding shape")
+        if not torch.isfinite(embeddings).all():
+            raise ValueError("encoder returned non-finite embeddings")
 
     def _encode_texts(self, texts, model, normalize, batch_size):
         distributed = dist.is_available() and dist.is_initialized()

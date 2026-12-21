@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-retrieval = ["numpy>=1.24", "torch>=2.6", "transformers>=4.44,<5"]
+retrieval = ["numpy>=1.24", "torch>=2.6", "transformers>=4.44,<5", "beir==2.2.0"]
 index = ["numpy>=1.24", "faiss-cpu>=1.8"]
 index-gpu = ["numpy>=1.24", "faiss-gpu-cu12"]
 reader = ["torch>=2.6", "transformers>=4.44,<5", "accelerate"]
@@ -21,4 +21,4 @@ qa = ["datasets>=4,<5", "huggingface-hub>=0.25,<1"]
 rag-prepare-data = "rag_pipeline.data.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["rag_pipeline*"]
+include = ["rag_pipeline*", "utils", "utils.src"]
