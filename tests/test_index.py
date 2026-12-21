@@ -190,7 +190,7 @@ class IndexTests(unittest.TestCase):
         import io
 
         directory = self.make_embeddings()
-        with redirect_stdout(io.StringIO()), patch("build_index.logging.basicConfig"):
+        with redirect_stdout(io.StringIO()), patch("rag_pipeline.cli.build_index.logging.basicConfig"):
             result = main(["--embeddings_dir", str(directory), "--output_dir", str(self.output),
                            "--n_subquantizers", "1", "--n_bits", "1", "--indexing_batch_size", "2"])
         self.assertEqual(result, 0)

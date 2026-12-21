@@ -160,12 +160,12 @@ class ResumeExperimentTests(unittest.TestCase):
     def test_recovers_interrupted_final_promotion(self):
         reader = FakeReader()
         import rag_pipeline.experiment_resume as runner
-        original = runner._atomic_json
+        original = runner.write_json_atomic
         def write(path, data):
             if Path(path).name == "manifest.json":
                 raise OSError("disk interrupted")
             return original(path, data)
-        with patch.object(runner, "_atomic_json", side_effect=write), self.assertRaises(OSError):
+        with patch.object(runner, "write_json_atomic", side_effect=write), self.assertRaises(OSError):
             run_experiment(RAGPipeline(reader), self.source, self.output, top_k=1, resume=True)
         self.assertTrue((self.output / "predictions.jsonl").exists())
         self.assertFalse((self.output / "manifest.json").exists())

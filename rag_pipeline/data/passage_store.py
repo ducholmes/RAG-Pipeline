@@ -13,23 +13,12 @@ import sqlite3
 import time
 import uuid
 
-from .._artifacts import file_info
-from ..types import Document
-from .loaders import iter_corpus
+from .._artifacts import file_info, write_json_atomic
+from .. import Document
+from .corpus import iter_corpus
 
 
 logger = logging.getLogger(__name__)
-
-
-def _atomic_json(path, value):
-    from .._artifacts import write_json
-    path = Path(path)
-    staged = path.with_name(path.name + ".part")
-    try:
-        write_json(staged, value)
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 def _positive(value, name):
@@ -72,7 +61,7 @@ def _seal(path, state):
     logger.info("Computing completed SQLite checksum: %s", path)
     metadata = {**state, "database": file_info(path), "database_mtime_ns": path.stat().st_mtime_ns,
                 "created_at_utc": datetime.now(timezone.utc).isoformat()}
-    _atomic_json(path.with_name(path.name + ".manifest.json"), metadata)
+    write_json_atomic(path.with_name(path.name + ".manifest.json"), metadata)
 
 
 def build_passage_store(corpus_path, store_path, *, batch_size=5000, resume=False):
@@ -298,6 +287,6 @@ def verify_passage_store(path, *, refresh=False):
         connection.close()
     if refresh:
         metadata["database_mtime_ns"] = path.stat().st_mtime_ns
-        _atomic_json(manifest, metadata)
+        write_json_atomic(manifest, metadata)
         logger.info("SQLite verified; manifest mtime refreshed")
     return {"valid": True, "rows": rows, "store_id": metadata["store_id"]}

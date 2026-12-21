@@ -1,29 +1,20 @@
-"""Importable RAG orchestration and experiment runner for paper repositories."""
+"""Run retrieval, optional compression, and answer generation for one question."""
 
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import datetime, timezone
-from itertools import chain
 import json
 import math
-import os
-from pathlib import Path
 import sys
 import time
 
-from ._artifacts import file_info, input_metadata, new_directory, runtime_versions, staged_files, write_json
-from .data import iter_qa
-from .evaluation import METRIC_PROFILE, ResultSummary
+from . import Document
 from .evaluation.results import _measurement
+from .experiment import run_experiment as run_experiment
 from .reader import format_context
-from .types import Document
 
 
-def _positive(value, name, *, zero=False):
-    if type(value) is not int or value < (0 if zero else 1):
-        raise ValueError(f"{name} must be a {'nonnegative' if zero else 'positive'} integer")
+_READER_MEASUREMENTS = ("context_tokens", "prompt_tokens", "output_tokens", "reading_time")
 
 
 def _synchronize_cuda():
@@ -35,7 +26,7 @@ def _synchronize_cuda():
             torch.cuda.synchronize(device)
 
 
-def _documents(documents, top_k):
+def _prepare_context(documents, top_k):
     if isinstance(documents, (str, bytes)) or not isinstance(documents, Sequence) or len(documents) < top_k:
         raise ValueError(f"requires at least {top_k} retrieved documents")
     selected = []
@@ -50,13 +41,24 @@ def _documents(documents, top_k):
             selected.append(Document(str(identifier), "" if title is None else title, document.get("text"), document.get("score")))
         else:
             raise ValueError("documents must contain Document objects or mappings")
-    format_context(selected)  # Validate title/text without changing content.
+    original_context = format_context(selected)
     for document in selected:
         if not isinstance(document.id, str) or not document.id.strip():
             raise ValueError("Document.id must be a non-empty string")
         if document.score is not None and (isinstance(document.score, bool) or not isinstance(document.score, (int, float)) or not math.isfinite(document.score)):
             raise ValueError("document score must be a finite number or null")
-    return selected
+    return selected, original_context
+
+
+def _reader_measurements(reader_result):
+    if not isinstance(reader_result, dict) or not isinstance(reader_result.get("answer"), str):
+        raise ValueError("reader must return an answer string and token/latency measurements")
+    if any(name not in reader_result or reader_result[name] is None for name in _READER_MEASUREMENTS):
+        raise ValueError("reader result is missing token/latency measurements")
+    return {
+        name: _measurement(reader_result[name], name, tokens=name != "reading_time")
+        for name in _READER_MEASUREMENTS
+    }
 
 
 class RAGPipeline:
@@ -80,137 +82,54 @@ class RAGPipeline:
                 "method": {"name": self.method_name, "config": deepcopy(self.method_config)}}
 
     def run(self, question, documents=None, top_k=20):
-        _positive(top_k, "top_k")
+        if type(top_k) is not int or top_k < 1:
+            raise ValueError("top_k must be a positive integer")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string")
         retrieval_time = None
         if documents is None:
-            if self.retriever is None:
-                raise ValueError("live retrieval requires a retriever")
-            _synchronize_cuda()
-            started = time.perf_counter()
-            results = self.retriever.retrieve([question], top_k=top_k)
-            _synchronize_cuda()
-            retrieval_time = time.perf_counter() - started
-            if len(results) != 1:
-                raise ValueError("retriever must return one document list per question")
-            documents = results[0]
-        selected = _documents(documents, top_k)
-        original = format_context(selected)
-        context, compression_time = original, 0.0
-        if self.compressor is not None:
-            _synchronize_cuda()
-            started = time.perf_counter()
-            context = self.compressor(question, list(selected))
-            _synchronize_cuda()
-            compression_time = time.perf_counter() - started
-            if not isinstance(context, str):
-                raise ValueError("compressor must return a context string (empty is allowed)")
-        result = self.reader.generate_answer(question, context)
-        if not isinstance(result, dict) or not isinstance(result.get("answer"), str):
-            raise ValueError("reader must return an answer string and token/latency measurements")
-        required = ("context_tokens", "prompt_tokens", "output_tokens", "reading_time")
-        if any(name not in result or result[name] is None for name in required):
-            raise ValueError("reader result is missing token/latency measurements")
-        for name in required:
-            _measurement(result[name], name, tokens=name != "reading_time")
-        original_tokens = len(self.reader.tokenizer.encode(original, add_special_tokens=False))
-        total = compression_time + result["reading_time"]
+            documents, retrieval_time = self._retrieve_documents(question, top_k)
+        selected_documents, original_context = _prepare_context(documents, top_k)
+        context, compression_time = self._compress_context(question, selected_documents, original_context)
+        reader_result = self.reader.generate_answer(question, context)
+
+        measurements = _reader_measurements(reader_result)
+        original_tokens = len(self.reader.tokenizer.encode(original_context, add_special_tokens=False))
+        total_time = compression_time + measurements["reading_time"]
         return {
-            "question": question, "ctxs": [asdict(document) for document in selected],
-            "original_context": original, "context": context, "prediction": result["answer"],
+            "question": question,
+            "ctxs": [asdict(document) for document in selected_documents],
+            "original_context": original_context,
+            "context": context,
+            "prediction": reader_result["answer"],
             "original_tokens": original_tokens,
-            **{name: result[name] for name in required},
-            "retrieval_time": retrieval_time, "compression_time": compression_time,
-            "total_time": total,
-            "retrieval_inclusive_time": retrieval_time + total if retrieval_time is not None else None,
+            **measurements,
+            "retrieval_time": retrieval_time,
+            "compression_time": compression_time,
+            "total_time": total_time,
+            "retrieval_inclusive_time": retrieval_time + total_time if retrieval_time is not None else None,
         }
 
+    def _retrieve_documents(self, question, top_k):
+        if self.retriever is None:
+            raise ValueError("live retrieval requires a retriever")
+        _synchronize_cuda()
+        started = time.perf_counter()
+        results = self.retriever.retrieve([question], top_k=top_k)
+        _synchronize_cuda()
+        retrieval_time = time.perf_counter() - started
+        if len(results) != 1:
+            raise ValueError("retriever must return one document list per question")
+        return results[0], retrieval_time
 
-def _labels(provenance):
-    while isinstance(provenance, dict):
-        if isinstance(provenance.get("dataset"), str):
-            return provenance["dataset"], provenance.get("split")
-        provenance = provenance.get("source")
-    return None, None
-
-
-def run_experiment(pipeline, input_path, output_dir, *, mode="cached", top_k=20,
-                   warmup_runs=0, latency_repeats=1, limit=None, resume=False):
-    """Run first-example warm-up, then R complete runs per selected question.
-
-    Returns the summary. First-run prediction/tokens define QA statistics;
-    all runs define latency statistics. No model loading or file I/O is timed.
-    """
-    if mode not in {"cached", "live"}:
-        raise ValueError("mode must be cached or live")
-    _positive(top_k, "top_k")
-    _positive(warmup_runs, "warmup_runs", zero=True)
-    _positive(latency_repeats, "latency_repeats")
-    if limit is not None:
-        _positive(limit, "limit")
-    if mode == "live" and pipeline.retriever is None:
-        raise ValueError("live mode requires a retriever")
-    if resume:
-        from .experiment_resume import run_resumable
-        return run_resumable(pipeline, input_path, output_dir, mode=mode, top_k=top_k,
-                             warmup_runs=warmup_runs, latency_repeats=latency_repeats, limit=limit)
-    directory = new_directory(output_dir)
-    source = Path(input_path)
-    before = source.stat()
-    info, provenance = file_info(source), input_metadata(source)
-    dataset, split = _labels(provenance)
-    config = {"mode": mode, "top_k": top_k, "warmup_runs": warmup_runs, "latency_repeats": latency_repeats, "limit": limit}
-    predictions, summary_path, manifest_path = [directory / name for name in ("predictions.jsonl", "summary.json", "manifest.json")]
-    accumulator = ResultSummary()
-    def run(record):
-        try:
-            if mode == "cached" and "ctxs" not in record:
-                raise ValueError("cached mode requires ctxs")
-            return pipeline.run(record["question"], documents=record.get("ctxs") if mode == "cached" else None, top_k=top_k)
-        except (ValueError, RuntimeError) as error:
-            raise ValueError(f"question {record['id']!r}: {error}") from error
-    with closing(iter_qa(source, dataset=dataset or "custom", split=split or "dev", limit=limit)) as examples:
-        first = next(examples, None)
-        if first is None:
-            raise ValueError("experiment input contains no questions")
-        for _ in range(warmup_runs):
-            run(first)
-        with staged_files([predictions, summary_path, manifest_path]) as stages:
-            with stages[predictions].open("w", encoding="utf-8", newline="\n") as stream:
-                for record in chain([first], examples):
-                    runs = [run(record) for _ in range(latency_repeats)]
-                    scored = accumulator.add({**record, **runs[0], "runs": runs})
-                    stream.write(json.dumps(scored, ensure_ascii=False, allow_nan=False) + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            after = source.stat()
-            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                raise ValueError("QA input changed during experiment")
-            result = accumulator.finish()
-            result.update({"dataset": dataset, "split": split, "source": provenance,
-                           "method": pipeline.metadata["method"], "config": config})
-            write_json(stages[summary_path], result)
-            torch = sys.modules.get("torch")
-            hardware = {"cuda_runtime": None, "gpus": []}
-            if torch is not None:
-                hardware = {"cuda_runtime": torch.version.cuda,
-                            "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else []}
-            write_json(stages[manifest_path], {
-                "kind": "rag_experiment", "format_version": 1, "complete": True,
-                "metric_profile": METRIC_PROFILE, "dataset": dataset, "split": split,
-                "input": {"path": str(source.resolve()), **info}, "source": provenance,
-                "pipeline": pipeline.metadata, "config": config,
-                "measurement": {
-                    "total_time": "compression_time + reading_time; excludes retrieval",
-                    "retrieval_inclusive_time": "sum of stage times in live mode; null for cached",
-                    "excluded": ["model_index_corpus_load", "context_token_counting", "file_io", "baseline_context_formatting"],
-                    "tokens": "reader tokenizer; context counts without special tokens",
-                    "quality": "first run per question", "latency": "all measured runs; warm-up excluded",
-                    "backend": type(pipeline.reader).__name__,
-                },
-                "files": {path.name: file_info(stages[path]) for path in (predictions, summary_path)},
-                "runtime": runtime_versions(), "hardware": hardware,
-                "created_at_utc": datetime.now(timezone.utc).isoformat(),
-            })
-    return result
+    def _compress_context(self, question, selected_documents, original_context):
+        if self.compressor is None:
+            return original_context, 0.0
+        _synchronize_cuda()
+        started = time.perf_counter()
+        context = self.compressor(question, list(selected_documents))
+        _synchronize_cuda()
+        compression_time = time.perf_counter() - started
+        if not isinstance(context, str):
+            raise ValueError("compressor must return a context string (empty is allowed)")
+        return context, compression_time

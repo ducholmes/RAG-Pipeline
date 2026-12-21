@@ -18,7 +18,7 @@ from rag_pipeline import Document
 from rag_pipeline.data import load_passages
 from rag_pipeline.retrieval import DenseRetriever
 import retrieve
-import rag_pipeline.retrieval.loading as retrieval_loading
+import rag_pipeline.retrieval.retriever as retriever_module
 
 
 HAS_INDEX = all(importlib.util.find_spec(name) is not None for name in ("numpy", "faiss"))
@@ -93,7 +93,7 @@ class RetrieverTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             if mock_encoder:
-                with patch.object(retrieval_loading, "_load_encoder", return_value=self.encoder):
+                with patch.object(retriever_module, "_load_query_encoder", return_value=self.encoder):
                     code = retrieve.main(arguments)
             else:
                 code = retrieve.main(arguments)
@@ -148,7 +148,7 @@ class RetrieverTests(unittest.TestCase):
         self.build()
         pq_path = self.root / "pq"
         pq = build_index(self.root / "embeddings", pq_path, indexing_batch_size=2, n_subquantizers=1, n_bits=1)
-        with patch.object(retrieval_loading, "_load_encoder", return_value=self.encoder) as loader:
+        with patch.object(retriever_module, "_load_query_encoder", return_value=self.encoder) as loader:
             retrieved = DenseRetriever.from_index(pq_path, self.corpus)
         loader.assert_called_once_with(self.encoder.metadata, device="cpu")
         self.assertEqual(retrieved.index.metadata["index_type"], "IndexPQ")
@@ -296,7 +296,7 @@ assert not {'torch', 'transformers'} & sys.modules.keys()
             invalid = deepcopy(metadata)
             invalid.update(change)
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "encoder metadata"):
-                retrieval_loading._load_encoder(invalid, device="cpu",  )
+                retriever_module._load_query_encoder(invalid, device="cpu",  )
 
 
 if __name__ == "__main__":

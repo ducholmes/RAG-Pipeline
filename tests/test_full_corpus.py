@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from rag_pipeline.data import SQLitePassageStore, build_passage_store, verify_passage_store
-import rag_pipeline.data.store as stores
+import rag_pipeline.data.passage_store as stores
 
 HAS_INDEX = all(importlib.util.find_spec(name) for name in ("numpy", "faiss"))
 if HAS_INDEX:
@@ -89,7 +89,7 @@ class StoreTests(unittest.TestCase):
         script = """
 import os
 import sys
-import rag_pipeline.data.store as stores
+import rag_pipeline.data.passage_store as stores
 original = stores._insert_batch
 def insert(connection, state, batch):
     if state['rows']:
@@ -348,7 +348,7 @@ class ShardTests(StoreTests):
         with patch.object(retriever.encoder, "encode_queries", side_effect=fail_encoding), self.assertRaises(RuntimeError):
             retrieve_to_file(retriever, source, output, top_k=5, batch_size=2)
         self.assertEqual(retriever.encoder.queries, ["20", "21"])
-        import rag_pipeline.retrieval.workspace as workspace
+        import rag_pipeline.retrieval.sharded_retrieval as workspace
         def fail_export(path, value):
             raise RuntimeError("export interrupted")
         with patch.object(workspace, "write_json", side_effect=fail_export), self.assertRaises(RuntimeError):

@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from ..types import Document
+from .. import Document
 from . import normalize_text as text_normalization
 
 

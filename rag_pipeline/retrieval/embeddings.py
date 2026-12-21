@@ -23,7 +23,7 @@ import numpy as np
 
 from ..data import iter_corpus, SQLitePassageStore
 from .._resources import check_memory, check_disk
-from ..data._io import file_sha256
+from .._artifacts import file_sha256
 from . import DEFAULT_BATCH_SIZE
 
 

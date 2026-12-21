@@ -17,7 +17,7 @@ def __getattr__(name):
             from .shards import ShardedIndex
             return ShardedIndex
         if name == "retrieve_to_file":
-            from .workspace import retrieve_to_file
+            from .sharded_retrieval import retrieve_to_file
             return retrieve_to_file
         if name == "DenseRetriever":
             from .retriever import DenseRetriever

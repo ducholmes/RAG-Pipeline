@@ -12,8 +12,8 @@ import tempfile
 from typing import Iterator
 import zlib
 
-from ..types import Document
-from ._io import file_sha256, write_json
+from .. import Document
+from .._artifacts import file_sha256, write_json
 
 
 class CorpusError(ValueError):
@@ -236,6 +236,7 @@ def sample_corpus(
                 "requested_limit": limit,
                 "documents": count,
             },
+            sync=False,
         )
         staged.replace(output)
         staged_manifest.replace(manifest)

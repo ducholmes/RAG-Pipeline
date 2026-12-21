@@ -1,4 +1,4 @@
-"""Small transactional file groups shared by QA, evaluation and experiments."""
+"""Hash, verify, and publish files produced by the pipeline."""
 
 from contextlib import contextmanager
 from hashlib import sha256
@@ -9,13 +9,21 @@ from pathlib import Path
 import platform
 
 
+CHUNK_SIZE = 1024 * 1024
+
+
+def file_sha256(path):
+    digest = sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def file_info(path):
     path = Path(path)
-    digest = sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return {"size_bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+    digest = file_sha256(path)
+    return {"size_bytes": path.stat().st_size, "sha256": digest}
 
 
 def runtime_versions():
@@ -28,12 +36,23 @@ def runtime_versions():
     return result
 
 
-def write_json(path, payload):
+def write_json(path, payload, *, sync=True):
     with Path(path).open("w", encoding="utf-8", newline="\n") as stream:
         json.dump(payload, stream, ensure_ascii=False, indent=2, allow_nan=False)
         stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+        if sync:
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def write_json_atomic(path, payload):
+    path = Path(path)
+    staged = path.with_name(path.name + ".part")
+    try:
+        write_json(staged, payload)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def new_directory(path):

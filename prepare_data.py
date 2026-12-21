@@ -1,6 +1,6 @@
-"""Prepare corpus artifacts using the reusable rag_pipeline package."""
+"""Run the prepare_data command from a source checkout."""
 
-from rag_pipeline.data.cli import main
+from rag_pipeline.cli.prepare_data import main
 
 
 if __name__ == "__main__":

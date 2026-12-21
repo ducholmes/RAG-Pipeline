@@ -1,23 +1,6 @@
-"""Score existing reader/experiment predictions without model dependencies."""
+"""Run the evaluate command from a source checkout."""
 
-import argparse
-import json
-import sys
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Evaluate EXIT-style answer EM/F1, tokens and latency")
-    parser.add_argument("--input", required=True)
-    parser.add_argument("--output_dir", required=True)
-    args = parser.parse_args(argv)
-    try:
-        from rag_pipeline.evaluation import evaluate_predictions
-        result = evaluate_predictions(args.input, args.output_dir)
-    except (OSError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-    return 0
+from rag_pipeline.cli.evaluate import main
 
 
 if __name__ == "__main__":

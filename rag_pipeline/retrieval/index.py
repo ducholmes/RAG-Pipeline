@@ -22,7 +22,7 @@ import re
 import faiss
 import numpy as np
 
-from ..data._io import file_sha256
+from .._artifacts import file_sha256
 from .embeddings import _read_manifest as _read_embedding_manifest
 from .embeddings import _write_manifest, iter_embeddings
 

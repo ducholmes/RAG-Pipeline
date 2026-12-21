@@ -7,7 +7,7 @@ EXIT-RAG checkout's compressors/baselines/exit/core.py and exit_rag.py.
 from collections.abc import Mapping, Sequence
 from string import Formatter
 
-from ..types import Document
+from .. import Document
 
 
 QA_PROMPT_TEMPLATE = """Context information is below.

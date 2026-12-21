@@ -41,7 +41,9 @@ def retrieve_to_file(retriever, questions_path, output_path, *, top_k=20, batch_
     manifest = output.with_name(output.name + ".manifest.json")
     initial_stat = source.stat()
     source_info = file_info(source)
-    fingerprint = {"input": source_info, "index": file_info(index.directory / "manifest.json"),
+    index_identity = (index.metadata if index.metadata.get("kind") == "prebuilt_sharded_faiss_index"
+                      else file_info(index.directory / "manifest.json"))
+    fingerprint = {"input": source_info, "index": index_identity,
                    "encoder": retriever.encoder.metadata, "device": index.device, "output_path": str(output.resolve()),
                    "top_k": top_k, "batch_size": batch_size, "runtime": runtime_versions()}
     if output.exists() or manifest.exists():

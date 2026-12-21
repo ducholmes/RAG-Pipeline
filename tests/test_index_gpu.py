@@ -408,7 +408,7 @@ class GpuControlFlowTests(unittest.TestCase):
             self.assertTrue(gpu.float16_quantized)
             self.assertEqual(gpu.index_id_to_db_id, fixture.ids)
             self.assertEqual(gpu.metadata["source"]["embedding_manifest"]["config"]["dimension"], 3)
-            with redirect_stdout(io.StringIO()) as output, patch("build_index.logging.basicConfig"):
+            with redirect_stdout(io.StringIO()) as output, patch("rag_pipeline.cli.build_index.logging.basicConfig"):
                 result = main([
                     "--embeddings_dir", str(source), "--output_dir", str(self.root / "cli"),
                     "--device", "cuda:0", "--use_float16", "--indexing_batch_size", "2",

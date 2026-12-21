@@ -12,10 +12,9 @@ from types import SimpleNamespace
 import faiss
 import numpy as np
 
-from .._artifacts import file_info, runtime_versions
+from .._artifacts import file_info, runtime_versions, write_json_atomic
 from .._resources import check_disk, check_memory
 from ..data import SQLitePassageStore
-from ..data.store import _atomic_json
 from .embeddings import _read_manifest, _read_file
 from .index import _device, _check_gpu, _positive_int, _vectors
 
@@ -121,14 +120,14 @@ def build_sharded_index(embeddings_dir, output_dir, passages, *, shard_size=1000
                         "dimension": dimension, "expected_vectors": expected, "vectors": 0,
                         "shard_size": shard_size, "shards": [], "store": identity,
                         "source": {"embedding_manifest_sha256": source_info["sha256"], "embedding_manifest": embedding}}
-            _atomic_json(directory / "manifest.json", manifest)
+            write_json_atomic(directory / "manifest.json", manifest)
         check_disk(directory, (expected - manifest["vectors"]) * dimension * 4)
         execution = _Device(dimension, device)
         manifest.setdefault("sessions", []).append({"at_utc": datetime.now(timezone.utc).isoformat(),
                                                     "device": execution.device, "dtype": "float32",
                                                     "indexing_batch_size": indexing_batch_size,
                                                     "runtime": runtime_versions()})
-        _atomic_json(directory / "manifest.json", manifest)
+        write_json_atomic(directory / "manifest.json", manifest)
         current = None
         offset = 0
         try:
@@ -161,7 +160,7 @@ def build_sharded_index(embeddings_dir, output_dir, passages, *, shard_size=1000
         if manifest["vectors"] != expected or file_info(source_dir / "manifest.json") != source_info:
             raise ValueError("embedding totals/source changed during shard build")
         manifest["complete"] = True
-        _atomic_json(directory / "manifest.json", manifest)
+        write_json_atomic(directory / "manifest.json", manifest)
     return directory / "manifest.json"
 
 
@@ -178,7 +177,7 @@ def _commit_shard(directory, manifest, execution, index):
         updated = {**manifest, "shards": [*manifest["shards"], {
             "filename": name, "row_start": manifest["vectors"], "row_count": index.ntotal, **info,
         }], "vectors": manifest["vectors"] + index.ntotal}
-        _atomic_json(directory / "manifest.json", updated)
+        write_json_atomic(directory / "manifest.json", updated)
         manifest.update(updated)
         logger.info("Committed %s: %d vectors", name, updated["vectors"])
     finally:
@@ -193,16 +192,64 @@ def merge_topk(old_rows, old_scores, new_rows, new_scores, k):
     return np.take_along_axis(rows, order, axis=1), np.take_along_axis(scores, order, axis=1)
 
 
+def _inspect_prebuilt_shards(directory, store):
+    manifest = directory / "manifest.json"
+    if manifest.exists() or manifest.is_symlink():
+        raise ValueError(f"{manifest}: use the standard index loader when a manifest is present")
+    if any(directory.glob("*.part")):
+        raise ValueError(f"{directory}: unfinished .part files are present")
+
+    filenames = {path.name for path in directory.glob("shard-*.faiss")}
+    if not filenames:
+        raise ValueError(f"{directory}: expected shard-000.faiss and subsequent shards")
+    entries = []
+    dimension, row_start = None, 0
+    for number in range(len(filenames)):
+        filename = f"shard-{number:03d}.faiss"
+        if filename not in filenames:
+            raise ValueError(f"{directory}: missing {filename}; shard numbering must be consecutive")
+        path = directory / filename
+        before = path.stat()
+        info = file_info(path)
+        native = faiss.read_index(str(path))
+        if (not isinstance(native, faiss.IndexFlatIP) or native.metric_type != faiss.METRIC_INNER_PRODUCT
+                or native.d < 1 or native.ntotal < 1):
+            raise ValueError(f"{path}: expected a nonempty IndexFlatIP shard")
+        shard_dimension, row_count = native.d, native.ntotal
+        del native
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(f"{path}: shard changed while inspecting it")
+        if dimension is not None and dimension != shard_dimension:
+            raise ValueError(f"{path}: dimension differs from the other shards")
+        dimension = shard_dimension
+        entries.append({"filename": filename, "row_start": row_start, "row_count": row_count, **info})
+        row_start += row_count
+    if row_start != len(store):
+        raise ValueError(f"shard vector count ({row_start}) must equal passage store row count ({len(store)})")
+    return {
+        "kind": "prebuilt_sharded_faiss_index",
+        "index_type": "IndexFlatIP", "metric": "inner_product", "dtype": "float32",
+        "dimension": dimension, "vectors": row_start,
+        "shard_size": max(entry["row_count"] for entry in entries),
+        "shards": entries, "store": store.identity,
+        "row_mapping": "caller_confirmed_store_order",
+    }
+
+
 class ShardedIndex:
     is_sharded = True
     use_float16 = False
     float16_quantized = False
 
-    def __init__(self, directory, store, *, device="cpu", memory_budget_mb=None):
+    def __init__(self, directory, store, *, device="cpu", memory_budget_mb=None, _prebuilt=False):
         self.directory = Path(directory)
-        self.metadata = read_shard_manifest(self.directory)
-        if store.identity != self.metadata["store"]:
-            raise ValueError("sharded index and passage store identities differ")
+        if _prebuilt:
+            self.metadata = _inspect_prebuilt_shards(self.directory, store)
+        else:
+            self.metadata = read_shard_manifest(self.directory)
+            if store.identity != self.metadata["store"]:
+                raise ValueError("sharded index and passage store identities differ")
         self.store = store
         self.vector_sz = self.metadata["dimension"]
         self.execution = _Device(self.vector_sz, device)
