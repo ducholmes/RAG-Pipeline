@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from itertools import chain
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from ._artifacts import file_info, input_metadata, runtime_versions, write_json_
 from .data import iter_qa
 from .evaluation import METRIC_PROFILE, ResultSummary
 from .experiment import _experiment_hardware, _labels, _run_record, _score_record
+
+logger = logging.getLogger(__name__)
 
 
 def run_resumable(pipeline, input_path, output_dir, *, mode, top_k, warmup_runs, latency_repeats, limit):
@@ -36,10 +39,12 @@ def run_resumable(pipeline, input_path, output_dir, *, mode, top_k, warmup_runs,
             raise ValueError("experiment resume configuration/input/runtime differs")
         if file_info(summary_path) != metadata["files"][summary_path.name]:
             raise ValueError("experiment summary checksum mismatch")
+        logger.info("RAG run already complete: %s", directory)
         return json.loads(summary_path.read_text(encoding="utf-8"))
     state = _load_checkpoint(checkpoint, predictions, partial, fingerprint)
     if not partial.exists() or partial.stat().st_size < state["output_bytes"]:
         raise ValueError("prediction checkpoint is missing committed bytes")
+    logger.info("RAG run starting with %d completed questions", state["questions"])
     with partial.open("r+b") as stream:
         accumulator, digest = _restore_predictions(stream, state)
         state["sessions"].append({"started_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -70,6 +75,7 @@ def run_resumable(pipeline, input_path, output_dir, *, mode, top_k, warmup_runs,
                     state.update({"questions": state["questions"] + 1, "output_bytes": stream.tell(),
                                   "prefix_sha256": digest.hexdigest()})
                     write_json_atomic(checkpoint, state)
+                    logger.info("Completed question %d", state["questions"])
     after = source.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ValueError("QA input changed during experiment")
