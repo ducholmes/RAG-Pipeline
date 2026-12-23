@@ -5,6 +5,7 @@ configurable QA templates, single special-token insertion, token counts,
 and revision metadata.
 """
 
+import logging
 from numbers import Integral
 from pathlib import Path
 import time
@@ -13,6 +14,8 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from .prompts import QA_PROMPT_TEMPLATE, _validate_template, build_qa_prompt
+
+logger = logging.getLogger(__name__)
 
 
 class TransformersReader:
@@ -133,6 +136,12 @@ class TransformersReader:
             )
         inputs = inputs.to(self.device)
         self.model.eval()
+        log_started_at = time.perf_counter()
+        logger.info(
+            "Reader generation starting: prompt_tokens=%d, device=%s, max_new_tokens=%d",
+            prompt_tokens, inputs.input_ids.device, self.max_new_tokens,
+        )
+        generation_started_at = time.perf_counter()
         with torch.inference_mode():
             outputs = self.model.generate(
                 input_ids=inputs.input_ids, attention_mask=inputs.attention_mask,
@@ -142,9 +151,14 @@ class TransformersReader:
                 do_sample=False,
             )
         self._synchronize_cuda()
+        generation_finished_at = time.perf_counter()
         generated = outputs[0, prompt_tokens:]
         answer = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
-        reading_time = time.perf_counter() - started_at
+        reading_time = (log_started_at - started_at) + (time.perf_counter() - generation_started_at)
+        logger.info(
+            "Reader generation finished: output_tokens=%d, generation_seconds=%.2f",
+            generated.numel(), generation_finished_at - generation_started_at,
+        )
         return {
             "answer": answer,
             "context_tokens": len(self.tokenizer.encode(context, add_special_tokens=False)),
